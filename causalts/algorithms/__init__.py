@@ -20,6 +20,30 @@ from __future__ import annotations
 
 _ALGO_REGISTRY: dict[str, callable] = {}
 
+# Built-in algorithms register themselves as an import side effect. The
+# top-level package imports lazily (to keep torch optional), so we import the
+# built-ins on demand here. CDNOTS and CEDAR are torch-free; GRACE needs torch.
+_BUILTINS = (
+    "causalts.cdnots.phase3_utils",  # cdnots, cdnots+
+    "causalts.cedar.discovery",  # cedar
+)
+_BUILTINS_LOADED = False
+
+
+def _ensure_builtins_registered() -> None:
+    global _BUILTINS_LOADED
+    if _BUILTINS_LOADED:
+        return
+    import importlib
+
+    from .._optional import torch_available
+
+    for mod in _BUILTINS:
+        importlib.import_module(mod)
+    if torch_available():
+        importlib.import_module("causalts.grace")  # grace, grace-ss
+    _BUILTINS_LOADED = True
+
 
 def register_algorithm(name: str):
     """Decorator to register a discovery function under *name*.
@@ -44,7 +68,12 @@ def register_algorithm(name: str):
 
 
 def list_algorithms() -> list[str]:
-    """Return sorted list of all registered algorithm names."""
+    """Return sorted list of all registered algorithm names.
+
+    Built-in algorithms are registered on first call. GRACE (``grace`` /
+    ``grace-ss``) appears only when PyTorch is installed.
+    """
+    _ensure_builtins_registered()
     return sorted(_ALGO_REGISTRY)
 
 
@@ -68,6 +97,7 @@ def run_algorithm(name: str, df, ci_test, max_lag, **kwargs):
     -------
     CausalResult
     """
+    _ensure_builtins_registered()
     if name not in _ALGO_REGISTRY:
         raise ValueError(f"Unknown algorithm {name!r}. Available: {list_algorithms()}")
     return _ALGO_REGISTRY[name](df=df, ci_test=ci_test, max_lag=max_lag, **kwargs)

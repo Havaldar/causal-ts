@@ -17,12 +17,20 @@ from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
+
+from .._optional import require_torch
+
+# GRACE is fundamentally neural; torch + lightning are hard requirements here.
+# This module is only imported when a GRACE entry point is used (the top-level
+# package imports it lazily), so the error surfaces exactly when GRACE is run.
+require_torch("GRACE (run_cdnots_gated / run_stability_selection)", need_lightning=True)
+
+import torch  # noqa: E402
+import torch.nn as nn  # noqa: E402
+import torch.nn.functional as F  # noqa: E402
 from pytorch_lightning import LightningModule, Trainer  # noqa: E402
 from pytorch_lightning.callbacks import EarlyStopping  # noqa: E402
-from torch.utils.data import DataLoader, TensorDataset
+from torch.utils.data import DataLoader, TensorDataset  # noqa: E402
 
 if TYPE_CHECKING:
     from .result import GraceResult

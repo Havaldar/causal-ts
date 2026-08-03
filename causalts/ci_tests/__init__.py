@@ -68,11 +68,28 @@ def create_ci_test(name, data, **kwargs):
         return _REGISTRY[name](data=data, **kwargs)
     if name in _LAZY_REGISTRY:
         mod_path, cls_name = _LAZY_REGISTRY[name]
-        mod = importlib.import_module(mod_path)
+        mod = _import_ci_module(mod_path, f"the {name!r} CI test")
         cls = getattr(mod, cls_name)
         _REGISTRY[name] = cls
         return cls(data=data, **kwargs)
     raise ValueError(f"Unknown CI test '{name}'. Available: {sorted(list_ci_tests())}")
+
+
+def _import_ci_module(mod_path, feature):
+    """Import a CI-test module, turning a missing-torch error into guidance.
+
+    The GPU-accelerated tests import PyTorch at module load. When torch is not
+    installed (it is an optional dependency), re-raise with an actionable
+    message instead of a bare ``ModuleNotFoundError``.
+    """
+    try:
+        return importlib.import_module(mod_path)
+    except ModuleNotFoundError as exc:
+        if exc.name in ("torch", "pytorch_lightning"):
+            from .._optional import require_torch
+
+            require_torch(feature, need_lightning=exc.name == "pytorch_lightning")
+        raise
 
 
 def list_ci_tests():
@@ -92,7 +109,7 @@ def __getattr__(name):
     loading torch or other heavy dependencies.
     """
     if name in _CLASS_TO_MODULE:
-        mod = importlib.import_module(_CLASS_TO_MODULE[name])
+        mod = _import_ci_module(_CLASS_TO_MODULE[name], f"the {name} CI test")
         cls = getattr(mod, name)
         globals()[name] = cls
         return cls
