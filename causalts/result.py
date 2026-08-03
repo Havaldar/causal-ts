@@ -106,3 +106,49 @@ class CausalResult:
 
     def summary(self, mechanism_type="linear", top_k=5):
         return self._bridge().summary(mechanism_type=mechanism_type, top_k=top_k)
+
+    # ------------------------------------------------------------------
+    # Serialization
+    # ------------------------------------------------------------------
+
+    def save(self, path, fmt=None, metadata=None):
+        """Save the discovered graph to ``path``.
+
+        Format is inferred from the file extension (``.json``, ``.npz``,
+        ``.npy``, ``.graphml``, ``.gml``, ``.dot``) or forced with ``fmt``.
+        ``var_names`` and, when available, an edge-strength ``val_matrix`` are
+        stored automatically. See :func:`causalts.io.save_graph`.
+
+        Parameters
+        ----------
+        path : str
+            Destination file.
+        fmt : str, optional
+            Force a format from :func:`causalts.io.list_formats`.
+        metadata : dict, optional
+            Extra JSON-serializable fields merged into the auto-collected
+            metadata (algorithm class name, number of variables/lags).
+
+        Returns
+        -------
+        str
+            The path written.
+        """
+        from .io import save_graph
+
+        val_matrix = getattr(self, "val_matrix", None)
+        meta = {
+            "algorithm": type(self).__name__,
+            "n_vars": len(self.var_names),
+            "max_lag": int(self.cg_tig.shape[2] - 1),
+        }
+        if metadata:
+            meta.update(metadata)
+        return save_graph(
+            self.cg_tig,
+            path,
+            var_names=self.var_names,
+            val_matrix=val_matrix,
+            metadata=meta,
+            fmt=fmt,
+        )

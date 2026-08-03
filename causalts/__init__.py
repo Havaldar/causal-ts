@@ -26,6 +26,7 @@ from .grace.gated_discovery import (  # noqa: F401
     run_stability_selection,
 )
 from .grace.result import GraceResult  # noqa: F401
+from .io import load_graph, save_graph  # noqa: F401
 from .result import CausalResult  # noqa: F401
 from .tigramite_discovery import (  # noqa: F401
     run_lpcmci,
