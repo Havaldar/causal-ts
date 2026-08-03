@@ -41,8 +41,18 @@ Causal-TS is a Python framework for causal discovery in time series data. It imp
 Install the latest release from PyPI:
 
 ```bash
-pip install causalts
+pip install causalts            # core: CDNOTS/CEDAR with the CPU parcorr test
+pip install "causalts[torch]"   # + GPU CI tests (splitkci, kci, rcot, ...)
+pip install "causalts[grace]"   # + GRACE (adds PyTorch Lightning)
+pip install "causalts[all]"     # everything, incl. dowhy + tigramite
 ```
+
+PyTorch is an **optional** dependency. The core constraint-based path
+(CDNOTS/CEDAR with the CPU `parcorr` test) runs without it, so the base install
+stays lightweight. The GPU-accelerated CI tests, GRACE, and CDNOTS's
+nonstationarity-based orientation require the `torch` (or `grace`) extra and
+raise a clear message if it is missing. When torch is installed, CUDA and Apple
+MPS are auto-detected at runtime; CPU is the fallback.
 
 For development, install from a clone:
 
@@ -51,9 +61,6 @@ git clone https://github.com/bloomberg/causal-ts.git
 cd causal-ts
 pip install -e ".[dev,dowhy,tigramite]"
 ```
-
-PyTorch is installed automatically. CUDA and Apple MPS are auto-detected at
-runtime; CPU is the fallback.
 
 ## Quick Start
 

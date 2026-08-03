@@ -24,7 +24,6 @@ import statsmodels.api as sm
 from scipy.stats import multiscale_graphcorr
 from sklearn.linear_model import LassoCV, LassoLarsCV
 
-from ..ci_tests import kci_gpu as kci
 from ..plotting import _core as tp
 from ..utils.helpers import set_up_logging
 
@@ -1108,6 +1107,10 @@ class SYPI:  # SYstemathic Path Isolation for causal discovery — DEPRECATED
         """
         Detect direct and indirect causes of the last row of X, from the candidate time series in X
         """
+        # KCIGPU (torch-backed) is only needed on this legacy path; import lazily
+        # so the rest of CEDAR runs without the optional torch dependency.
+        from ..ci_tests import kci_gpu as kci
+
         other_cols = self.data.columns[self.data.columns != target].tolist()
         if self.make_log:
             self.logger.debug(f"\n##### {target} #####")

@@ -11,9 +11,7 @@ from copy import deepcopy
 
 import numpy as np
 import pandas as pd
-import torch
 
-from ..ci_tests.kci_gpu import apply_H, rbf_kernel_gpu
 from .meek import meek
 from .result import CdnotsResult
 from .skeleton_discovery import (
@@ -133,6 +131,10 @@ def infer_nonsta_dir(X, Y, c_indx, width="empirical"):
     float
         Test statistic.
     """
+    from .._optional import require_torch
+
+    torch = require_torch("CDNOTS nonstationarity-based orientation (infer_nonsta_dir)")
+    from ..ci_tests.kci_gpu import apply_H, rbf_kernel_gpu
 
     T, d = X.shape
 
