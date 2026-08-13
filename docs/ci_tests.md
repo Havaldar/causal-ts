@@ -95,6 +95,7 @@ Use `check_linearity(df)` from `causalts.utils.linearity` to run the Ramsey RESE
 | `dfcit` | Distribution-free | {fas}`gauge;sd-text-primary` moderate | High recall on nonlinear data; handles mixed discrete-continuous |
 | `kci` | Kernel | {fas}`snail;sd-text-danger` slow | General nonlinear; uses all samples (no split bias) |
 | `cmiknn-gpu` | k-NN | {fas}`snail;sd-text-danger` slow | Nonparametric baseline |
+| `cca` | Linear, vector-valued | {fas}`bolt;sd-text-warning` instant | Vector / grouped nodes (blocks of columns) |
 
 ---
 
@@ -191,6 +192,37 @@ Signature kernel CI for path-valued data via PDE-based computation.
 **Limitations:**
 - Not designed for standard tabular time-series observations — underperforms vs kernel tests on VAR data
 - Computational cost scales with path length and truncation order
+
+### `cca`
+Partial canonical correlation — the vector-valued CI test. Both sides may be *blocks* of columns: the blocks are residualised on the conditioning set, their canonical correlations are computed, and Wilks' Lambda becomes a p-value through Bartlett's chi-square approximation with `p × q` degrees of freedom. The statistic reported is the largest canonical correlation.
+
+**Strengths:**
+- Only test that accepts vector-valued `X` and `Y` — the basis of [vector-level discovery](#vector-level-discovery)
+- Near-instant analytic p-value; reduces exactly to `parcorr-gpu` when both blocks are one column wide
+- Rank-deficient blocks (collinear or duplicated columns) are handled by truncating the whitening spectrum, with degrees of freedom from the effective ranks
+
+**Limitations:**
+- Linear, like `parcorr-gpu` — misses nonlinear dependence between blocks
+- Degrees of freedom grow as `p × q`, so wide blocks need proportionally more samples
+
+(vector-level-discovery)=
+## Vector-Level Discovery
+
+`cca` exists so that a *node* can be a vector: a yield curve, a sensor array, an embedding. Group the columns and run discovery over the groups:
+
+```python
+from causalts import run_vector_cdnots
+
+groups = {"A": ["a1", "a2"], "B": ["b1", "b2", "b3"], "C": ["c1", "c2"]}
+res = run_vector_cdnots(df, groups, num_lags=1)
+res.var_names  # ['A', 'B', 'C'] — cg_tig is indexed by group, not column
+```
+
+Discovery runs over a group-level matrix with one slot per vector node, while every CI test is expanded back to the full column blocks. Worth knowing:
+
+- **Width costs samples.** A `p`-wide against `q`-wide test spends `p × q` degrees of freedom before the conditioning set. When power runs short, narrow the blocks or drop lags rather than raising `alpha`.
+- **Width 1 is a scalar node**, so scalar and vector nodes mix freely in one graph.
+- Pass `algorithm="cdnots+"` for the two-phase skeleton, or `indep_test=` for any other CI test whose `__call__` accepts lists of column indices.
 
 ---
 

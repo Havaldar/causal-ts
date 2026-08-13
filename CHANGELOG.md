@@ -15,7 +15,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 * CDNOTS+ algorithm — PCMCI+-style two-phase skeleton for improved precision on dense graphs
 * CEDAR algorithm — scalable pairwise discovery with automatic lag selection
 * GRACE algorithm — hybrid neural gates with L0 regularization for high-dimensional settings
-* 8 GPU-accelerated conditional independence tests (KCI, SplitKCI, DFCIT, SigKCI, RCOT, ParCorr, CMIknn, GCMI) plus StratifiedCIT and CMIknnMixedGPU for mixed data
+* 9 GPU-accelerated conditional independence tests (KCI, SplitKCI, DFCIT, SigKCI, RCOT, ParCorr, CMIknn, GCMI, CCA) plus StratifiedCIT and CMIknnMixedGPU for mixed data
+* CCA conditional independence test (`cca`) — partial canonical correlation with a Wilks' Lambda / Bartlett p-value, accepting vector-valued X and Y
+* Vector-level causal discovery (`run_vector_cdnots`) — treat groups of columns as single multivariate nodes
 * CLI (`causal-ts`) with `discover`, `generate`, `evaluate`, and `plot` commands
 * DoWhy integration for causal effect estimation, counterfactuals, and root-cause analysis
 * Comprehensive documentation and example notebooks

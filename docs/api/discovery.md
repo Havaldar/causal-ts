@@ -74,3 +74,19 @@ Use :func:`~causalts.cdnots.phase3_utils.run_cdnots` instead.
 ```{eval-rst}
 .. autofunction:: causalts.cdnots.phase3_utils.cdnots_discovery
 ```
+
+---
+
+## Vector-Level Discovery
+
+```{eval-rst}
+.. autofunction:: causalts.vector.discovery.run_vector_cdnots
+```
+
+```{eval-rst}
+.. autoclass:: causalts.vector.grouping.VectorCIT
+   :members:
+   :show-inheritance:
+
+.. autofunction:: causalts.vector.grouping.normalize_groups
+```

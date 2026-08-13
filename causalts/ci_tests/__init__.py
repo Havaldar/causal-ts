@@ -16,6 +16,7 @@ _LAZY_REGISTRY = {
     "dfcit": ("causalts.ci_tests.dfcit_gpu", "DFCITGPU"),
     "sigkci": ("causalts.ci_tests.sigkci_gpu", "SigKCIGPU"),
     "gcmi": ("causalts.ci_tests.gcmi_gpu", "GCMIGPU"),
+    "cca": ("causalts.ci_tests.cca_gpu", "CCAGPU"),
     "cmiknn-mixed-gpu": ("causalts.ci_tests.cmiknn_mixed_gpu", "CMIknnMixedGPU"),
     "gsquared": ("causalts.ci_tests.causallearn_tests", "CausalLearnGsq"),
     "fisherz": ("causalts.ci_tests.causallearn_tests", "CausalLearnFisherZ"),

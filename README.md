@@ -11,7 +11,7 @@
 
 📚 **[Full documentation is on Read the Docs](https://causal-ts.readthedocs.io/en/latest/)** — algorithm deep-dives, CI test guide, CLI reference, and worked example notebooks.
 
-Causal-TS is a Python framework for causal discovery in time series data. It implements four discovery algorithms and eight GPU-accelerated conditional independence tests, along with built-in visualization and evaluation tools.
+Causal-TS is a Python framework for causal discovery in time series data. It implements four discovery algorithms and nine GPU-accelerated conditional independence tests, along with built-in visualization and evaluation tools.
 
 **Algorithms:**
 
@@ -32,6 +32,7 @@ Causal-TS is a Python framework for causal discovery in time series data. It imp
 | `kci` | Nonlinear (kernel) | slow |
 | `dfcit` | Distribution-free | moderate |
 | `cmiknn-gpu` | Nonparametric (k-NN) | slow |
+| `cca` | Linear, vector-valued | instant |
 
 
 ## Getting Started
@@ -85,6 +86,26 @@ print(f"F1={metrics['F1']:.3f}, SHD={metrics['SHD']}")
 res.plot()
 compare_graphs(ground_truth, res.cg_tig[:d, :d, :], var_names=list(df.columns))
 ```
+
+## Vector-Level Discovery
+
+When a node is a group of columns rather than one column — a yield curve, a
+sensor array, an embedding — group them and let the `cca` test compare whole
+blocks. The resulting graph has one node per group:
+
+```python
+from causalts import run_vector_cdnots
+
+groups = {"A": ["a1", "a2"], "B": ["b1", "b2", "b3"], "C": ["c1", "c2"]}
+res = run_vector_cdnots(df, groups, num_lags=1)
+
+res.var_names  # ['A', 'B', 'C'] — cg_tig is indexed by group, not column
+res.plot()
+```
+
+Width-1 groups behave as ordinary scalar nodes, so scalar and vector nodes mix
+freely. Pass `algorithm="cdnots+"` for the two-phase skeleton, or `indep_test=`
+for any other CI test that accepts vector-valued `X` and `Y`.
 
 ## Roadmap
 

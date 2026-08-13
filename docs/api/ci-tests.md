@@ -99,3 +99,13 @@
    :members:
    :show-inheritance:
 ```
+
+---
+
+## CCAGPU
+
+```{eval-rst}
+.. autoclass:: causalts.ci_tests.cca_gpu.CCAGPU
+   :members:
+   :show-inheritance:
+```

@@ -1,6 +1,6 @@
 ---
 html_meta:
-  "description": "Causal discovery for nonstationary time series — CDNOTS, CDNOTS+, CEDAR, GRACE, 8 GPU CI tests"
+  "description": "Causal discovery for nonstationary time series — CDNOTS, CDNOTS+, CEDAR, GRACE, 9 GPU CI tests"
 ---
 
 ```{toctree}
@@ -22,7 +22,7 @@ cli
       <h1>Causal-<span class="ct-logo-ts">TS</span></h1>
       <p class="tagline">
         Causal discovery for nonstationary time series.<br/>
-        Four discovery algorithms · Eight GPU-accelerated CI tests · Effect estimation.
+        Four discovery algorithms · Nine GPU-accelerated CI tests · Effect estimation.
       </p>
       <div class="btn-group">
         <a href="getting_started/index.html" class="ct-btn ct-btn-primary">Get Started</a>
@@ -40,7 +40,7 @@ cli
   </div>
   <div class="ct-stat-div"></div>
   <div class="ct-stat">
-    <span class="ct-stat-num">8</span>
+    <span class="ct-stat-num">9</span>
     <span class="ct-stat-label">CI Tests</span>
   </div>
   <div class="ct-stat-div"></div>
@@ -113,7 +113,7 @@ Constraint-based skeleton + neural L0-gated refinement (Hard Concrete). Orientat
 ::::{grid} 3
 :gutter: 3
 
-:::{grid-item-card} {fas}`vials;1.1em;sd-text-primary` &nbsp; 8 GPU CI Tests
+:::{grid-item-card} {fas}`vials;1.1em;sd-text-primary` &nbsp; 9 GPU CI Tests
 :link: ci_tests
 :link-type: doc
 :shadow: sm

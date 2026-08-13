@@ -33,3 +33,5 @@ from .tigramite_discovery import (  # noqa: F401
     run_pcmciplus,
     run_tigramite,
 )
+from .vector.discovery import run_vector_cdnots  # noqa: F401
+from .vector.grouping import VectorCIT  # noqa: F401

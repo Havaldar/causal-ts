@@ -249,6 +249,19 @@ ci = CMIknnGPU(np.zeros((2, 2)), device="cpu", k=0.2, early_stop=True)
 - **Speed:** O(T²) k-NN search. Slow at large T.
 - **Use when:** Nonparametric baseline; sensitive to many dependency types.
 
+### CCAGPU — Partial Canonical Correlation (Linear, vector-valued)
+
+```python
+from causalts.ci_tests.cca_gpu import CCAGPU
+ci = CCAGPU(np.zeros((2, 2)), device="cpu")
+p, rho = ci([0, 1, 2], [3, 4], [5, 6])  # X, Y, Z may each be column blocks
+```
+
+- **Detects:** Linear dependence between *blocks* of columns. The only test accepting vector-valued X and Y.
+- **Statistic:** Largest canonical correlation of the residualised blocks; p-value from Wilks' Lambda via Bartlett's chi-square with `p*q` degrees of freedom.
+- **Speed:** Near-instant. Analytic p-value.
+- **Use when:** Nodes are vectors (yield curve, sensor array, embedding) — this is the CI test behind `run_vector_cdnots`. Reduces to `parcorr-gpu` for one-column blocks. Wide blocks need more samples, since df grows as `p*q`.
+
 ### Decision Guide
 
 ```
@@ -266,6 +279,7 @@ High collinearity in conditioning sets?
 
 Special cases:
   Stochastic processes / SDEs → sigkci
+  Vector / grouped nodes      → cca
   Runtime-constrained         → parcorr-gpu or gcmi
 ```
 
@@ -276,6 +290,23 @@ Special cases:
 - gcmi is NOT a true MI estimator: cannot detect non-monotone relationships.
 
 GPU tests accept `device="cpu"/"cuda"/"mps"`. CDNOTS and CEDAR overwrite CI test data internally, so pass placeholder data at construction: `ParCorrGPU(np.zeros((2,2)), device="cpu")`.
+
+## Vector-Level (Group) Discovery
+
+When a node is a group of columns rather than one column:
+
+```python
+from causalts import run_vector_cdnots
+
+groups = {"A": ["a1", "a2"], "B": ["b1", "b2", "b3"], "C": ["c1", "c2"]}
+res = run_vector_cdnots(df, groups, num_lags=1)
+res.var_names  # ['A', 'B', 'C'] — cg_tig is indexed by group, not column
+res.groups     # resolved {name: [column names]}
+```
+
+- Groups may be a `{name: [columns]}` mapping or a list of column lists (auto-named `G0`, `G1`, ...). Columns must not repeat across groups; ungrouped columns are ignored.
+- Defaults to the `cca` CI test; pass `indep_test=` for another vector-capable test, `algorithm="cdnots+"` for the two-phase skeleton. Other `run_cdnots` keywords (`alpha`, `include_C`, `lag_list`, `max_degree`, ...) pass through.
+- Width-1 groups behave as scalar nodes, so scalar and vector nodes can be mixed. A `p`-wide vs `q`-wide test spends `p*q` degrees of freedom — narrow blocks or drop lags when power runs short.
 
 ## Choosing an Algorithm
 

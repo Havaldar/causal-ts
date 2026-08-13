@@ -49,6 +49,11 @@ Conditional Independence Test Selection Guide
   sigkci       Signature kernel CI for path-valued data (SDEs, diffusions).
                Captures temporal structure that pointwise tests ignore.
 
+  cca          Partial canonical correlation. Near-instant (analytic).
+               The only test taking VECTOR-valued X and Y (blocks of columns
+               tested as one unit), so it is what vector-level discovery runs
+               on. Linear; reduces to parcorr-gpu for one-column blocks.
+
 When to use what
 ----------------
   Linear data, any T               -> parcorr-gpu (recommended), then gcmi
@@ -57,6 +62,7 @@ When to use what
   Nonlinear, high collinearity     -> kci (uses all data, most robust)
   Monotone nonlinear, fast needed  -> gcmi (analytic, near-instant)
   Stochastic processes / SDEs      -> sigkci
+  Vector / grouped nodes           -> cca (see run_vector_cdnots)
   Runtime-constrained              -> parcorr-gpu or gcmi
 
 Key tradeoffs
