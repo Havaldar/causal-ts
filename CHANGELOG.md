@@ -187,6 +187,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   where the target is observed, and leaves a variable with an empty blanket unchanged
   (it regressed the target on itself). Lags from a stepped `lag_list` are mapped
   correctly (#141).
+* Documentation: the regime detectors are now documented on the Discovery API page,
+  with their parameters and what `assign` (and, for the changepoint detectors,
+  `detect_segments`) returns. The page said they subclass `RegimeDetector`; it is a
+  protocol they implement. `QuantileRegimeDetector`, `SeasonalRegimeDetector` and
+  `ColumnRegimeDetector` now have tests (#182).
 
 ## [0.28.1]
 

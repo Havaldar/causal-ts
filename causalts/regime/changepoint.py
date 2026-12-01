@@ -253,11 +253,41 @@ class LeveneRegimeDetector:
         )
 
     def assign(self, df: pd.DataFrame) -> np.ndarray:
+        """Label each row with the regime of the segment it falls in.
+
+        Parameters
+        ----------
+        df : DataFrame
+            Data of shape ``(T, d)``.
+
+        Returns
+        -------
+        ndarray
+            ``int32`` array of length T with labels in ``[0, n_regimes)``.
+            Segments between changepoints are binned by their mean signal
+            level (label 0 is the lowest); if there are no more segments
+            than ``n_regimes``, each segment gets its own label in time
+            order instead.
+        """
         signal = self._get_signal(df)
         bkps = self._find_breakpoints(signal)
         return _labels_from_cp(len(df), signal, bkps, self.n_regimes)
 
     def detect_segments(self, df: pd.DataFrame) -> list[Segment]:
+        """Return the segments between changepoints, each with its regime.
+
+        Parameters
+        ----------
+        df : DataFrame
+            Data of shape ``(T, d)``.
+
+        Returns
+        -------
+        list of Segment
+            Contiguous, non-overlapping segments covering all T rows, in
+            time order. Unlike :func:`~causalts.regime.segments.extract_segments`,
+            no minimum length is applied.
+        """
         signal = self._get_signal(df)
         bkps = self._find_breakpoints(signal)
         return _segments_from_cp(df, signal, bkps, self.n_regimes)
@@ -336,11 +366,41 @@ class KSRegimeDetector:
         )
 
     def assign(self, df: pd.DataFrame) -> np.ndarray:
+        """Label each row with the regime of the segment it falls in.
+
+        Parameters
+        ----------
+        df : DataFrame
+            Data of shape ``(T, d)``.
+
+        Returns
+        -------
+        ndarray
+            ``int32`` array of length T with labels in ``[0, n_regimes)``.
+            Segments between changepoints are binned by their mean signal
+            level (label 0 is the lowest); if there are no more segments
+            than ``n_regimes``, each segment gets its own label in time
+            order instead.
+        """
         signal = self._get_signal(df)
         bkps = self._find_breakpoints(signal)
         return _labels_from_cp(len(df), signal, bkps, self.n_regimes)
 
     def detect_segments(self, df: pd.DataFrame) -> list[Segment]:
+        """Return the segments between changepoints, each with its regime.
+
+        Parameters
+        ----------
+        df : DataFrame
+            Data of shape ``(T, d)``.
+
+        Returns
+        -------
+        list of Segment
+            Contiguous, non-overlapping segments covering all T rows, in
+            time order. Unlike :func:`~causalts.regime.segments.extract_segments`,
+            no minimum length is applied.
+        """
         signal = self._get_signal(df)
         bkps = self._find_breakpoints(signal)
         return _segments_from_cp(df, signal, bkps, self.n_regimes)
@@ -478,11 +538,41 @@ class CusumRegimeDetector:
             raise ValueError(f"Unknown target: {self.target!r}")
 
     def assign(self, df: pd.DataFrame) -> np.ndarray:
+        """Label each row with the regime of the segment it falls in.
+
+        Parameters
+        ----------
+        df : DataFrame
+            Data of shape ``(T, d)``.
+
+        Returns
+        -------
+        ndarray
+            ``int32`` array of length T with labels in ``[0, n_regimes)``.
+            Segments between changepoints are binned by their mean signal
+            level (label 0 is the lowest); if there are no more segments
+            than ``n_regimes``, each segment gets its own label in time
+            order instead.
+        """
         signal = self._get_signal(df)
         bkps = self._find_breakpoints(signal)
         return _labels_from_cp(len(df), signal, bkps, self.n_regimes)
 
     def detect_segments(self, df: pd.DataFrame) -> list[Segment]:
+        """Return the segments between changepoints, each with its regime.
+
+        Parameters
+        ----------
+        df : DataFrame
+            Data of shape ``(T, d)``.
+
+        Returns
+        -------
+        list of Segment
+            Contiguous, non-overlapping segments covering all T rows, in
+            time order. Unlike :func:`~causalts.regime.segments.extract_segments`,
+            no minimum length is applied.
+        """
         signal = self._get_signal(df)
         bkps = self._find_breakpoints(signal)
         return _segments_from_cp(df, signal, bkps, self.n_regimes)
@@ -652,11 +742,41 @@ class EnsembleRegimeDetector:
         return _merge_changepoints(all_cps, self.merge_tolerance, self.min_segment)
 
     def assign(self, df: pd.DataFrame) -> np.ndarray:
+        """Label each row with the regime of the segment it falls in.
+
+        Parameters
+        ----------
+        df : DataFrame
+            Data of shape ``(T, d)``.
+
+        Returns
+        -------
+        ndarray
+            ``int32`` array of length T with labels in ``[0, n_regimes)``.
+            Segments between changepoints are binned by their mean signal
+            level (label 0 is the lowest); if there are no more segments
+            than ``n_regimes``, each segment gets its own label in time
+            order instead.
+        """
         signal = self._get_signal(df)
         bkps = self._find_breakpoints(signal)
         return _labels_from_cp(len(df), signal, bkps, self.n_regimes)
 
     def detect_segments(self, df: pd.DataFrame) -> list[Segment]:
+        """Return the segments between changepoints, each with its regime.
+
+        Parameters
+        ----------
+        df : DataFrame
+            Data of shape ``(T, d)``.
+
+        Returns
+        -------
+        list of Segment
+            Contiguous, non-overlapping segments covering all T rows, in
+            time order. Unlike :func:`~causalts.regime.segments.extract_segments`,
+            no minimum length is applied.
+        """
         signal = self._get_signal(df)
         bkps = self._find_breakpoints(signal)
         return _segments_from_cp(df, signal, bkps, self.n_regimes)
@@ -852,6 +972,21 @@ class HMMRegimeDetector:
         return _sticky_viterbi(log_ep, log_tm, log_sp, cost)
 
     def assign(self, df: pd.DataFrame) -> np.ndarray:
+        """Label each row with its decoded hidden state.
+
+        Parameters
+        ----------
+        df : DataFrame
+            Data of shape ``(T, d)``.
+
+        Returns
+        -------
+        ndarray
+            Integer array of length T with labels in ``[0, k)``, where ``k``
+            is ``n_regimes`` or, for ``n_regimes="auto"``, the number of
+            states chosen by BIC. State numbers are the HMM's own and carry
+            no ordering.
+        """
         data = self._get_data(df)
         if self.n_regimes == "auto":
             k = self._select_n_regimes(data)
@@ -861,6 +996,19 @@ class HMMRegimeDetector:
         return self._decode_sticky(hmm, data)
 
     def detect_segments(self, df: pd.DataFrame) -> list[Segment]:
+        """Return each run of consecutive rows in one state as a segment.
+
+        Parameters
+        ----------
+        df : DataFrame
+            Data of shape ``(T, d)``.
+
+        Returns
+        -------
+        list of Segment
+            Contiguous, non-overlapping segments covering all T rows, in
+            time order.
+        """
         labels = self.assign(df)
         segments: list[Segment] = []
         start = 0

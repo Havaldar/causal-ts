@@ -191,7 +191,20 @@ class PeltRegimeDetector:
         ]
 
     def assign(self, df: pd.DataFrame) -> np.ndarray:
-        """Standard interface: per-timestep regime labels."""
+        """Label each row with the regime of the segment it falls in.
+
+        Parameters
+        ----------
+        df : DataFrame
+            Data of shape ``(T, d)``.
+
+        Returns
+        -------
+        ndarray
+            ``int32`` array of length T with labels in ``[0, n_regimes)``.
+            Segments between changepoints are classified by their mean
+            signal level, so label 0 is the lowest.
+        """
         signal = self._get_signal(df)
         breakpoints = self._run_pelt(signal)
         pelt_segments = self._classify_segments(signal, breakpoints)

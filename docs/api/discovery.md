@@ -180,11 +180,57 @@ a causal graph per regime. See the
 .. autoclass:: causalts.regime.RegimeParams
 ```
 
-Detectors (all subclass `causalts.regime.RegimeDetector`):
-`PeltRegimeDetector`, `ChangePointRegimeDetector`, `CusumRegimeDetector`,
-`HMMRegimeDetector`, `KSRegimeDetector`, `LeveneRegimeDetector`,
-`QuantileRegimeDetector`, `SeasonalRegimeDetector`, `ColumnRegimeDetector`,
-`EnsembleRegimeDetector`.
+### Regime detectors
+
+Every detector implements the `RegimeDetector` protocol (they do not subclass
+it): `assign(df)` returns an integer array of length T with one regime label
+per row, in `[0, n_regimes)`. Pass one as `detector=` to
+`run_regime_discovery`. The changepoint detectors also have
+`detect_segments(df)`, which returns the segments between changepoints
+directly.
+
+```{eval-rst}
+.. autoclass:: causalts.regime.RegimeDetector
+   :members: assign
+```
+
+Changepoint and hidden-state detectors:
+
+```{eval-rst}
+.. autoclass:: causalts.regime.PeltRegimeDetector
+   :members: assign, detect_segments
+
+.. autoclass:: causalts.regime.LeveneRegimeDetector
+   :members: assign, detect_segments
+
+.. autoclass:: causalts.regime.KSRegimeDetector
+   :members: assign, detect_segments
+
+.. autoclass:: causalts.regime.CusumRegimeDetector
+   :members: assign, detect_segments
+
+.. autoclass:: causalts.regime.EnsembleRegimeDetector
+   :members: assign, detect_segments
+
+.. autoclass:: causalts.regime.HMMRegimeDetector
+   :members: assign, detect_segments
+```
+
+Rule-based detectors:
+
+```{eval-rst}
+.. autoclass:: causalts.regime.QuantileRegimeDetector
+   :members: assign
+
+.. autoclass:: causalts.regime.ChangePointRegimeDetector
+   :members: assign
+
+.. autoclass:: causalts.regime.SeasonalRegimeDetector
+   :members: assign
+
+.. autoclass:: causalts.regime.ColumnRegimeDetector
+   :members: assign
+```
 
 ## Tigramite wrappers
 
