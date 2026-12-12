@@ -41,8 +41,10 @@ PRIOR = {
     # Fitted values come from generators/mar/fit_econ.py: a search minimising the distance
     # between synthetic and real feature distributions on ~970 stationary economic and financial
     # series (FRED-MD/QD transformed per McCracken & Ng, M4 Finance/Macro log-differences, FRED
-    # daily returns; evaluation/econ.py), then rounded by hand. Held-out loss 0.07 (raw fit 0.067,
-    # the previous hand-set prior 0.57). "fit:" marks a fitted number, "by hand:" a chosen one.
+    # daily returns; evaluation/econ.py), then rounded by hand: probabilities to round shares,
+    # keeping two decimals only where rounding further cost fit (shared AR and seasonality,
+    # where 0.05 or 0.1 scored 0.08-0.09). Held-out loss 0.069 (raw fit 0.067, the previous
+    # hand-set prior 0.57). "fit:" marks a fitted number, "by hand:" a chosen one.
     "max_components": 3, "max_core_order": 5,  # by hand
     # fit: 0.2 makes most draws lean on one regime, with others switched in now and then; the
     # data rarely shows an even blend of several dynamics.
@@ -55,16 +57,16 @@ PRIOR = {
     # rho < 1 is the stability guarantee. fit: 0.42 - growth rates and returns have short
     # memory (median lag-1 autocorrelation of the data is ~0), so the core stays weak.
     "core_persistence": (0.0, 0.42),
-    "core_positive": 0.65,  # fit: mild preference for positive coefficients (momentum over reversal)
+    "core_positive": 2 / 3,  # fit (0.65): mild preference for positive coefficients (momentum over reversal)
     # Shared AR filter of order 1-2 from partial autocorrelations ~ U(-pacf_max, pacf_max).
-    # fit: rare (6%) but strong (0.88): the few smooth, persistent series (rates, spreads in
+    # fit: rare (7%) but strong (0.88): the few smooth, persistent series (rates, spreads in
     # differences, monthly macro) need memory the weak core cannot give.
-    "shared_ar_prob": 0.06, "max_shared_order": 2, "pacf_max": 0.88,
+    "shared_ar_prob": 0.07, "max_shared_order": 2, "pacf_max": 0.88,
     # Seasonality. fit: only 7% of series - ~89% of the data has no dominant season once
     # transformed to growth rates. Periods: how often each is the dominant season in the data
     # (quarterly 4, monthly 12, weekly 52; 5 and 7 for business and calendar days). fit: Phi
     # ~ U(0.62, 0.92), a season that is clearly visible when present.
-    "seasonal_prob": 0.07, "calendar_periods": {4: 0.33, 12: 0.30, 52: 0.26, 5: 0.05, 7: 0.06},
+    "seasonal_prob": 0.07, "calendar_periods": {4: 0.3, 12: 0.3, 52: 0.25, 5: 0.05, 7: 0.1},
     "seasonal_coef": (0.62, 0.92),
     # Innovation law, each standardised to unit variance. fit: always heavy-tailed, t or
     # Laplace equally (the data's median kurtosis is ~7, normal is 3). t: df ~ U(3, 10); by
@@ -82,12 +84,12 @@ PRIOR = {
     "gjr_alpha": (0.01, 0.1), "gjr_gamma": (0.02, 0.2),
     "tgarch_alpha": (0.02, 0.2), "tgarch_beta": (0.6, 0.95),
     "sv_phi": (0.97, 0.99), "sv_sigma": (0.1, 0.5),
-    # Mixing schemes. fit: mostly independent switching (65%), with segments 20% and softmax
-    # 15% - persistent regimes are present in the data but not the rule. By hand: segment
+    # Mixing schemes. fit: mostly independent switching (60%), segments and softmax 20% each -
+    # persistent regimes are present in the data but not the rule. By hand: segment
     # lengths 30-1000 steps (log-uniform mean), concentration 0.1-1 (one regime per segment to
     # an even mix); softmax up to 3 lags, coefficients ~ N(0, scale^2), scale 0.5-5 (a nearly
     # independent draw to a sharp, threshold-like switch).
-    "mixing": {"independent": 0.65, "segments": 0.2, "softmax": 0.15},
+    "mixing": {"independent": 0.6, "segments": 0.2, "softmax": 0.2},
     "segment_length": (30, 1000), "segment_concentration": (0.1, 1.0),
     "softmax_lags": 3, "softmax_scale": (0.5, 5.0),
     # Burn-in, by hand: 200 steps plus 5 per lag of the core and shared AR, plus enough for the
