@@ -1,0 +1,7 @@
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.venv/
+evaluation/data/
+evaluation/fev_train.pkl
+generators/*/best_fit.json
