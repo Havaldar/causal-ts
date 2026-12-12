@@ -30,6 +30,7 @@ from functools import lru_cache
 
 import numpy as np
 from numba import njit
+from scipy.signal import lfilter
 from scipy.special import gammaln
 
 from ..base import Generator
@@ -101,15 +102,25 @@ PRIOR = {
     # cumulative sum (a level, like an index or a stock of something), a third the exponential
     # of that (a price: the output read as log returns). Before summing, y is centred on its
     # mean given the regimes (MARModel.integrate), scaled by its exact standard deviation, and
-    # given a drift d ~ N(0, 0.05^2) per step in standard deviations, clipped to +-0.15: over
+    # given a drift d ~ N(0, 0.05^2) per step in standard deviations, clipped to +-0.1: over
     # a few hundred steps the trend is visible but rarely swamps the noise. Exponentiated
     # series scale the summed path by a per-step log volatility LogU(0.003, 0.02): from a
     # quiet monthly macro series to a volatile daily stock (~2% a day).
     "integration": {"none": 1 / 3, "cumsum": 1 / 3, "exp_cumsum": 1 / 3},
-    "drift_scale": 0.05, "drift_max": 0.15, "log_vol": (0.003, 0.02),
+    "drift_scale": 0.05, "drift_max": 0.1, "log_vol": (0.003, 0.02),
+    # fit: a fifth of integrated series get persistent growth, AR(1) coefficient U(0.3, 0.9):
+    # the level then drifts locally before reverting. Real growth rates mostly have no memory
+    # (daily data ~0), but about a quarter of monthly and quarterly macro series have lag-1
+    # autocorrelation above 0.35; a fifth costs nothing in fit, a third or more is worse
+    # (held-out 0.084 at 35%, 0.10 at 50%, 0.13 for every series).
+    "growth_ar_prob": 0.2, "growth_ar": (0.3, 0.9),
 }
 
 INTEGRATIONS = ("none", "cumsum", "exp_cumsum")
+# By hand: the most a regime's level can add to the growth rate, in standard deviations per
+# step. With |drift| <= 0.1 and log_vol <= 0.02 the trend moves the log level by at most
+# 0.006 a step: at most 600 after 100k steps, under exp's overflow at 709 (tests: 100k).
+REGIME_DRIFT_MAX = 0.2
 
 
 @dataclass(frozen=True)
@@ -128,21 +139,32 @@ class MARModel:
     integration: str = "none"  # none, cumsum or exp_cumsum (see integrate)
     drift: float = 0.0         # per step, in standard deviations of y, added before summing
     log_vol: float = 0.0       # exp_cumsum: standard deviation of one log increment
+    growth_ar: float = 0.0     # persistence of the growth rate's noise when integrated, in [0, 1)
 
     def integrate(self, y: np.ndarray, regime_mean: np.ndarray) -> np.ndarray:
-        """y as is, or x = cumsum((y - regime_mean) / sd + drift), or exp(log_vol * x).
+        """y as is, or x = cumsum of a growth rate g, or exp(log_vol * x).
 
-        regime_mean is y's exact mean given the regimes drawn so far (the recursion without
-        noise). Subtracting it, not y's overall mean, keeps regimes' level differences from
-        becoming trends: under segment or softmax mixing a stretch can sit several standard
-        deviations off the overall mean for hundreds of steps, which summed is a steep
-        straight line and exponentiated overflows. Regimes still shape the increments'
-        volatility, persistence and tails; the trend is the drift alone, so it is bounded.
-        sd is y's exact standard deviation, a fixed scale; both are the same at every length,
-        so prefixes stay exact."""
+        g_t = n_t + clip(r_t, -REGIME_DRIFT_MAX, REGIME_DRIFT_MAX) + drift, in standard
+        deviations of y:
+          - r_t = (regime_mean_t - mean) / sd is where the active regimes hold the level
+            (regime_mean is y's exact mean given the regimes so far: the recursion without
+            noise). Summed, it is a local trend for as long as those regimes last. It is
+            capped: under segment or softmax mixing a stretch can sit several standard
+            deviations off the overall mean for hundreds of steps, which summed is a steep
+            straight line and exponentiated overflows.
+          - n_t = (y_t - regime_mean_t) / sd is the noise around that, passed through a
+            unit-variance AR(1) with coefficient growth_ar: persistent growth, so the level
+            drifts for a while before reverting.
+        Every piece is causal and uses exact moments, so prefixes stay exact."""
         if self.integration == "none":
             return y
-        x = np.cumsum((y - regime_mean) / np.sqrt(self.moments()[1]) + self.drift)
+        mean, var = self.moments()
+        sd, rho = np.sqrt(var), self.growth_ar
+        noise = (y - regime_mean) / sd
+        if rho:
+            noise = lfilter([np.sqrt(1 - rho * rho)], [1, -rho], noise, zi=[rho * noise[0]])[0]
+        growth = noise + np.clip((regime_mean - mean) / sd, -REGIME_DRIFT_MAX, REGIME_DRIFT_MAX) + self.drift
+        x = np.cumsum(growth)
         return x if self.integration == "cumsum" else np.exp(self.log_vol * x)
 
     def stationary(self, x: np.ndarray) -> np.ndarray:
@@ -159,6 +181,8 @@ class MARModel:
         parts = [f"{c.weight:.2f}:AR({len(c.ar)})" for c in self.components]
         shared = (f" | AR({len(self.shared_ar)})" if self.shared_ar else "") + (f" S{self.seasonal_period}" if self.seasonal_period else "")
         integrated = {"none": "", "cumsum": "; cumsum", "exp_cumsum": "; exp cumsum"}[self.integration]
+        if self.integration != "none":
+            integrated += f" d={self.drift:+.2f}" + (f" growth AR {self.growth_ar:.2f}" if self.growth_ar else "")
         return (f"MAR({', '.join(parts)}{shared}; {type(self.mixing).__name__}, "
                 f"{type(self.volatility).__name__}, {self.innovation}{integrated})")
 
@@ -191,8 +215,9 @@ def check(model: MARModel) -> None:
     if not is_stationary_ar(model.shared_ar) or not abs(model.seasonal_coef) < 1 or model.seasonal_period < 0:
         raise ValueError(f"{model}: shared AR must be stationary, |seasonal_coef| < 1, seasonal_period >= 0")
     if model.integration not in INTEGRATIONS or not np.isfinite(model.drift) or (
-            model.integration == "exp_cumsum" and not model.log_vol > 0):
-        raise ValueError(f"integration must be one of {INTEGRATIONS}, drift finite, log_vol > 0 for exp_cumsum")
+            model.integration == "exp_cumsum" and not model.log_vol > 0) or not 0 <= model.growth_ar < 1:
+        raise ValueError(f"integration must be one of {INTEGRATIONS}, drift finite, log_vol > 0 for exp_cumsum, "
+                         "0 <= growth_ar < 1")
     if isinstance(model.mixing, mx.Softmax) and np.shape(model.mixing.coefs)[0] != len(model.components):
         raise ValueError("Softmax.coefs needs one row per component")
 
@@ -281,7 +306,7 @@ class MAR(Generator):
             return model
         log_vol = float(np.exp(rng.uniform(*np.log(pr["log_vol"])))) if integration == "exp_cumsum" else 0.0
         return replace(model, integration=integration, drift=float(np.clip(rng.normal(0, pr["drift_scale"]), -pr["drift_max"], pr["drift_max"])),
-                       log_vol=log_vol)
+                       log_vol=log_vol, growth_ar=float(rng.uniform(*pr["growth_ar"])) if rng.random() < pr["growth_ar_prob"] else 0.0)
 
     def simulate(self, params: MARModel, length: int, rng: np.random.Generator) -> np.ndarray:
         check(params)

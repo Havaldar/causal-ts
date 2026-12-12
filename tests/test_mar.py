@@ -4,7 +4,7 @@ import pytest
 from generators.base import streams
 from generators.mar import (ARCH, GARCH, GJR, MAR, TGARCH, Component, Constant, Independent, MARModel, Segments,
                             Softmax, StochVol, is_valid, pacf_to_ar)
-from generators.mar.generator import abs_moment, innovations
+from generators.mar.generator import REGIME_DRIFT_MAX, abs_moment, innovations
 
 CORE = (Component(0.7, 1.0, 0.5, (0.6, -0.2)), Component(0.3, -2.0, 1.5, (0.3,)))
 VOLS = [Constant(), ARCH((0.3, 0.2)), GARCH(0.1, 0.85), GJR(0.05, 0.15, 0.8), TGARCH(0.03, 0.12, 0.85), StochVol(0.95, 0.3)]
@@ -72,16 +72,16 @@ def test_sampled_series_stay_bounded():
             assert np.abs(s.values - mean).max() < 100 * np.sqrt(var)
         else:
             step = m.stationary(s.values) / (m.log_vol if m.integration == "exp_cumsum" else 1)
-            assert np.abs(step).max() < 100
+            assert np.abs(step).max() < 100 / np.sqrt(1 - m.growth_ar)
 
 
 def test_exponentiated_series_stay_finite_and_positive():
-    """The drift is bounded (|d| <= 0.15 sd, log_vol <= 0.02: at most 0.003 of log level a
-    step), so even at 100k steps the log level stays far from exp's overflow at 709."""
-    gen = MAR({"integration": {"exp_cumsum": 1.0}})
+    """The trend is bounded (|d| <= 0.1 and regime drift <= 0.2 sd, log_vol <= 0.02: at most
+    0.006 of log level a step), so at 100k steps the log level stays below exp's overflow at 709."""
+    gen = MAR({"integration": {"exp_cumsum": 1.0}, "growth_ar_prob": 0.5})
     for i in range(200):
         x = gen.generate(100_000, (10, i)).values
-        assert x.min() > 0 and np.abs(np.log(x)).max() < 500
+        assert x.min() > 0 and np.abs(np.log(x)).max() < 709
 
 
 @pytest.mark.parametrize("mixing", [Independent(), Segments(50.0, 0.2), Softmax(((2.0, 0.0), (-2.0, 1.0)))],
@@ -91,7 +91,7 @@ def test_exponentiated_series_stay_finite_and_positive():
 def test_prefix_is_exact(mixing, volatility, integration):
     gen = MAR()
     model = MARModel(CORE, mixing, volatility, shared_ar=(0.5,), seasonal_period=7, seasonal_coef=0.5,
-                     integration=integration, drift=0.05, log_vol=0.01)
+                     integration=integration, drift=0.05, log_vol=0.01, growth_ar=0.0 if integration == "none" else 0.8)
     long = gen.generate_from(model, 1000, seed=5).values
     assert np.array_equal(gen.generate_from(model, 37, seed=5).values, long[:37])
 
@@ -99,8 +99,8 @@ def test_prefix_is_exact(mixing, volatility, integration):
 @pytest.mark.parametrize("mixing", [Independent(), Segments(50.0, 0.2), Softmax(((2.0, 0.0), (-2.0, 1.0)))],
                          ids=lambda m: type(m).__name__)
 def test_integration_wraps_the_stationary_series(mixing):
-    """Undoing the integration gives back the stationary series' deviations from its regime
-    mean, scaled to sd units, plus the drift; the regime means themselves add no trend."""
+    """Undoing the integration gives back the stationary series in sd units, with the regime
+    means' contribution capped and the drift added."""
     gen = MAR()
     base = MARModel(CORE, mixing, GJR(0.05, 0.15, 0.8), shared_ar=(0.5,))
     for integration, scale in (("cumsum", 1.0), ("exp_cumsum", 0.01)):
@@ -108,8 +108,8 @@ def test_integration_wraps_the_stationary_series(mixing):
                          drift=0.05, log_vol=0.01)
         steps = model.stationary(gen.generate_from(model, 20_000, seed=3).values) / scale
         y = gen.generate_from(base, 20_000, seed=3).values
-        assert np.corrcoef(steps, y[1:])[0, 1] > 0.3  # the same path, less its regime means (which vary a lot here)
-        assert abs(steps.mean() - 0.05) < 0.05 and 0.3 < steps.std() < 1.5  # drift, in sd units of y
+        assert np.corrcoef(steps, y[1:])[0, 1] > 0.5  # the same path
+        assert np.abs(steps.mean() - 0.05) < REGIME_DRIFT_MAX and 0.3 < steps.std() < 1.5  # sd units of y
 
 
 def test_segments_are_contiguous_mixes():
@@ -136,8 +136,9 @@ def test_softmax_regime_follows_the_state():
     MARModel(CORE, innovation="t", t_df=2.0),
     MARModel(CORE, integration="twice"),
     MARModel(CORE, integration="exp_cumsum", log_vol=0.0),
+    MARModel(CORE, integration="cumsum", growth_ar=1.0),
 ], ids=["core_not_contracting", "shared_ar", "seasonal", "garch", "tgarch", "gate_shape", "t_df", "integration",
-        "log_vol"])
+        "log_vol", "growth_ar"])
 def test_rejects_bad_params(model):
     with pytest.raises(ValueError):
         MAR().generate_from(model, 10, seed=0)
