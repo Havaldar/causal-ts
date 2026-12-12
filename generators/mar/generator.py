@@ -44,8 +44,10 @@ PRIOR = {
     # series (FRED-MD/QD transformed per McCracken & Ng, M4 Finance/Macro log-differences, FRED
     # daily returns; evaluation/econ.py), then rounded by hand: probabilities to round shares,
     # keeping two decimals only where rounding further cost fit (shared AR and seasonality,
-    # where 0.05 or 0.1 scored 0.08-0.09). Held-out loss 0.069 (raw fit 0.067, the previous
-    # hand-set prior 0.57). "fit:" marks a fitted number, "by hand:" a chosen one.
+    # where 0.05 or 0.1 scored 0.08-0.09). Held-out loss 0.069 for the stationary part (raw fit
+    # 0.067, the previous hand-set prior 0.57); 0.10 with integration, whose persistent-growth
+    # share is set above the fit for variety (see growth_ar_prob). "fit:" marks a fitted
+    # number, "by hand:" a chosen one.
     "max_components": 3, "max_core_order": 5,  # by hand
     # fit: 0.2 makes most draws lean on one regime, with others switched in now and then; the
     # data rarely shows an even blend of several dynamics.
@@ -108,12 +110,12 @@ PRIOR = {
     # quiet monthly macro series to a volatile daily stock (~2% a day).
     "integration": {"none": 1 / 3, "cumsum": 1 / 3, "exp_cumsum": 1 / 3},
     "drift_scale": 0.05, "drift_max": 0.1, "log_vol": (0.003, 0.02),
-    # fit: a fifth of integrated series get persistent growth, AR(1) coefficient U(0.3, 0.9):
-    # the level then drifts locally before reverting. Real growth rates mostly have no memory
-    # (daily data ~0), but about a quarter of monthly and quarterly macro series have lag-1
-    # autocorrelation above 0.35; a fifth costs nothing in fit, a third or more is worse
-    # (held-out 0.084 at 35%, 0.10 at 50%, 0.13 for every series).
-    "growth_ar_prob": 0.2, "growth_ar": (0.3, 0.9),
+    # By hand, over the fit: half of integrated series get persistent growth, AR(1) coefficient
+    # U(0.3, 0.9), so the level drifts locally before reverting (Nixtla-like wandering). The econ
+    # data alone favours a fifth: daily growth rates have no memory, and only about a quarter of
+    # monthly and quarterly macro series have lag-1 autocorrelation above 0.35. Half is chosen
+    # for variety in pretraining; held-out loss 0.10 against 0.068 at a fifth (0.13 for all).
+    "growth_ar_prob": 0.5, "growth_ar": (0.3, 0.9),
 }
 
 INTEGRATIONS = ("none", "cumsum", "exp_cumsum")
