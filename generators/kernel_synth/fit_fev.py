@@ -80,8 +80,8 @@ def current():
 
 
 def evaluate(t):
-    gen, rng = build(t), np.random.default_rng(1)  # common random numbers: candidates differ only by knobs
-    return TARGET.loss([features(gen.sample(n, rng).values) for n in LENGTHS]), t
+    gen = build(t)  # common random numbers: every candidate uses seeds (1, i), so they differ only by knobs
+    return TARGET.loss([features(gen.generate(n, (1, i)).values) for i, n in enumerate(LENGTHS)]), t
 
 
 def draw(rng, centre=None, scale=1.0):

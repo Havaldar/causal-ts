@@ -11,8 +11,9 @@ factor (1 - Phi B^s). Stationary components do not make the *mixture* second-ord
 stationary, so that is checked exactly and the model redrawn if it fails.
 
 Nothing depends on the series length. The chain starts at the mixture mean and runs a
-burn-in before the kept part, so a series is (approximately, up to the burn-in)
-a draw from the stationary process and its prefixes are shorter draws of it.
+burn-in (set by the model's order, not the length) before the kept part, and regimes and
+shocks are drawn one step at a time from their own streams. So for a given seed, the series
+of length n is exactly the first n points of the series of any longer length.
 Unlike Nixtla's default, values are not standardised per series: that would tie the
 scale of every point to the length.
 
@@ -22,10 +23,11 @@ Ranges follow Nixtla's defaults unless commented otherwise; none are fitted to d
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 
-from ..base import Generator, Series
+from ..base import Generator
 from ..kernel_synth.generator import PRIOR as KS_PRIOR
 
 PRIOR = {
@@ -50,17 +52,48 @@ PRIOR = {
 
 
 @dataclass(frozen=True)
+class Component:
+    """One regime's equation: y_t = intercept + sum_i ar_i y_{t-i} + noise_scale e_t, times an
+    optional seasonal factor (1 - seasonal_coef B^seasonal_period) on the AR side."""
+
+    weight: float
+    intercept: float
+    noise_scale: float
+    ar: tuple[float, ...]
+    seasonal_period: int = 0
+    seasonal_coef: float = 0.0
+
+    def coefs(self) -> np.ndarray:
+        """phi_1..phi_p of the expanded equation (the seasonal factor multiplied out)."""
+        phi = np.asarray(self.ar, float)
+        if not self.seasonal_period:
+            return phi
+        season = np.r_[1.0, np.zeros(self.seasonal_period - 1), -self.seasonal_coef]
+        return -np.convolve(np.r_[1.0, -phi], season)[1:]
+
+
+@dataclass(frozen=True)
 class MARModel:
-    weights: np.ndarray      # (K,)
-    intercepts: np.ndarray   # (K,)
-    noise_scales: np.ndarray  # (K,)
-    coefs: np.ndarray        # (K, p): phi_{k,1..p}, zero-padded to the longest component
-    innovation: str
-    t_df: float | None = None
+    """A mixture of AR equations; one is picked at each step with probability ``weight``."""
+
+    components: tuple[Component, ...]
+    innovation: str = "normal"  # normal, t or laplace, each with unit variance
+    t_df: float = 0.0           # degrees of freedom when innovation == "t"
+
+    def arrays(self):
+        """(weights, intercepts, noise scales, coefficient matrix zero-padded to the longest equation)."""
+        phis = [c.coefs() for c in self.components]
+        coefs = np.zeros((len(phis), max(1, max(len(f) for f in phis))))
+        for row, f in zip(coefs, phis):
+            row[: len(f)] = f
+        w = np.array([c.weight for c in self.components], float)
+        return (w / w.sum(), np.array([c.intercept for c in self.components], float),
+                np.array([c.noise_scale for c in self.components], float), coefs)
 
     def __repr__(self):
-        lags = [int(np.flatnonzero(c)[-1]) + 1 if c.any() else 0 for c in self.coefs]
-        return f"MAR(K={len(self.weights)}, w={np.round(self.weights, 2).tolist()}, orders={lags}, {self.innovation})"
+        parts = [f"{c.weight:.2f}:AR({len(c.ar)})" + (f"xS{c.seasonal_period}" if c.seasonal_period else "")
+                 for c in self.components]
+        return f"MAR({', '.join(parts)}, {self.innovation})"
 
 
 def pacf_to_ar(r: np.ndarray) -> np.ndarray:
@@ -71,31 +104,33 @@ def pacf_to_ar(r: np.ndarray) -> np.ndarray:
     return phi
 
 
-def second_order_radius(weights, coefs, iters: int = 300, tol: float = 1e-6) -> float:
-    """Spectral radius of X -> sum_k w_k A_k X A_k^T (A_k = companion of component k).
+def second_order_radius(weights, coefs, iters: int = 2000, tol: float = 1e-6) -> float:
+    """Spectral radius of T: X -> sum_k w_k A_k X A_k^T (A_k = companion of component k).
 
     The mixture's second moments converge iff this is < 1 (Wong & Li 2000). Power iteration
-    on the PSD cone, using the companion structure so each step is O(K p^2), not O(p^6);
-    stops once the estimate changes by less than ``tol``.
+    on X -> X + T(X) from the identity: T maps PSD matrices to PSD matrices, so its radius rho
+    is an eigenvalue with a PSD eigenvector, and the shift by I makes 1 + rho strictly dominant
+    (a seasonal model has many eigenvalues of modulus rho, which make plain power iteration
+    oscillate). The companion structure makes each step O(K p^2), not O(p^6).
     """
     p = coefs.shape[1]
-    x = np.eye(p)
+    x = np.eye(p) / p
 
     def apply(x):
-        out = np.zeros_like(x)
+        out = x.copy()
         for w, phi in zip(weights, coefs):
-            ax = np.vstack([phi @ x, x[:-1]])          # A x
-            out += w * np.vstack([ax @ phi, ax[:, :-1].T]).T  # (A x) A^T
+            ax = np.vstack([phi @ x, x[:-1]])                  # A x
+            out += w * np.vstack([ax @ phi, ax[:, :-1].T]).T   # (A x) A^T
         return out
 
-    rho = 0.0
+    est = 0.0
     for _ in range(iters):
         y = apply(x)
-        new, x = np.trace(y) / np.trace(x), y / np.trace(y)
-        if abs(new - rho) < tol:
-            return float(new)
-        rho = new
-    return float(rho)
+        new, x = np.trace(y) - 1, y / np.trace(y)  # tr x = 1
+        if abs(new - est) < tol:
+            break
+        est = new
+    return float(new)
 
 
 def innovations(rng, model: MARModel, n: int) -> np.ndarray:
@@ -107,61 +142,67 @@ def innovations(rng, model: MARModel, n: int) -> np.ndarray:
 
 
 class MAR(Generator):
-    """A random mixture autoregressive model per series, simulated past a burn-in."""
+    """A random mixture autoregressive model per series, simulated past a burn-in. Params are a ``MARModel``."""
 
     name = "mar"
+    param_types = {"MARModel": MARModel, "Component": Component}
 
     def __init__(self, prior: dict | None = None, max_tries: int = 20):
         self.prior = {**PRIOR, **(prior or {})}
         self.max_tries = max_tries  # redraws when the mixture isn't second-order stationary
 
-    def _component(self, rng, seasonal: int | None) -> np.ndarray:
-        pr = self.prior
-        p = int(rng.integers(1, pr["max_ar_order"] + 1))
-        phi = pacf_to_ar(rng.uniform(-pr["pacf_max"], pr["pacf_max"], p))
-        if seasonal:  # (1 - sum phi_i B^i)(1 - Phi B^s): a product of stationary factors is stationary
-            ar = np.convolve(np.r_[1.0, -phi], np.r_[1.0, np.zeros(seasonal - 1), -rng.uniform(*pr["seasonal_coef"])])
-            phi = -ar[1:]
-        return phi
+    def _pick(self, rng, table: dict):
+        keys, w = zip(*table.items())
+        return keys[int(np.searchsorted(np.cumsum(w), rng.random() * sum(w), side="right"))]
 
-    def sample_model(self, rng: np.random.Generator) -> MARModel:
+    def sample_params(self, rng: np.random.Generator) -> MARModel:
         pr = self.prior
         for _ in range(self.max_tries):
             k = int(rng.integers(1, pr["max_components"] + 1))
-            season = None
-            if rng.random() < pr["seasonal_prob"]:
-                periods, w = zip(*pr["calendar_periods"].items())
-                season = int(periods[np.searchsorted(np.cumsum(w), rng.random() * sum(w), side="right")])
-            phis = [self._component(rng, season if season and rng.random() < pr["seasonal_component_prob"] else None)
-                    for _ in range(k)]
-            coefs = np.zeros((k, max(len(f) for f in phis)))
-            for row, f in zip(coefs, phis):
-                row[: len(f)] = f
+            period = int(self._pick(rng, pr["calendar_periods"])) if rng.random() < pr["seasonal_prob"] else 0
             weights = rng.dirichlet(np.full(k, pr["weights_concentration"]))
-            if k == 1 or second_order_radius(weights, coefs) < 0.999:
-                break
-        else:
-            raise RuntimeError(f"no second-order stationary mixture in {self.max_tries} draws; check the prior")
-        names, probs = zip(*pr["innovations"].items())
-        innovation = names[np.searchsorted(np.cumsum(probs), rng.random() * sum(probs), side="right")]
-        return MARModel(
-            weights=weights,
-            intercepts=rng.normal(0, pr["intercept_scale"], k),
-            noise_scales=np.exp(rng.uniform(*np.log(pr["noise_scale"]), k)),
-            coefs=coefs, innovation=innovation,
-            t_df=float(rng.uniform(*pr["t_df"])) if innovation == "t" else None,
-        )
+            comps = []
+            for w in weights:
+                seasonal = period and rng.random() < pr["seasonal_component_prob"]
+                comps.append(Component(
+                    weight=float(w),
+                    intercept=float(rng.normal(0, pr["intercept_scale"])),
+                    noise_scale=float(np.exp(rng.uniform(*np.log(pr["noise_scale"])))),
+                    ar=tuple(pacf_to_ar(rng.uniform(-pr["pacf_max"], pr["pacf_max"], rng.integers(1, pr["max_ar_order"] + 1)))),
+                    seasonal_period=period if seasonal else 0,
+                    seasonal_coef=float(rng.uniform(*pr["seasonal_coef"])) if seasonal else 0.0,
+                ))
+            innovation = self._pick(rng, pr["innovations"])
+            model = MARModel(tuple(comps), innovation, float(rng.uniform(*pr["t_df"])) if innovation == "t" else 0.0)
+            if is_stationary(model):
+                return model
+        raise RuntimeError(f"no second-order stationary mixture in {self.max_tries} draws; check the prior")
 
-    def sample(self, length: int, rng: np.random.Generator) -> Series:
-        m = self.sample_model(rng)
-        p = m.coefs.shape[1]
+    def simulate(self, params: MARModel, length: int, rng: np.random.Generator) -> np.ndarray:
+        if not is_stationary(params):
+            raise ValueError(f"{params} is not second-order stationary")
+        w, c, sigma, coefs = params.arrays()
+        p = coefs.shape[1]
         burn = self.prior["burn_in"] + self.prior["burn_in_per_lag"] * p
         n = burn + length
-        regime = np.searchsorted(np.cumsum(m.weights), rng.random(n) * m.weights.sum(), side="right")
-        shock = m.intercepts[regime] + m.noise_scales[regime] * innovations(rng, m, n)
+        regime_rng, shock_rng = rng.spawn(2)  # separate streams: step t's draws don't depend on n
+        regime = np.searchsorted(np.cumsum(w), regime_rng.random(n), side="right")
+        shock = c[regime] + sigma[regime] * innovations(shock_rng, params, n)
         # Start every lag at the mixture mean: E y = sum w c / (1 - sum_k w_k sum_i phi_ki).
-        y = np.full(p + n, m.weights @ m.intercepts / (1 - m.weights @ m.coefs.sum(1)))
-        rev = m.coefs[:, ::-1]  # rev[k] @ y[t-p:t] = sum_i phi_{k,i} y_{t-i}
+        y = np.full(p + n, w @ c / (1 - w @ coefs.sum(1)))
+        rev = coefs[:, ::-1]  # rev[k] @ y[t-p:t] = sum_i phi_{k,i} y_{t-i}
         for t in range(n):
             y[p + t] = rev[regime[t]] @ y[t : p + t] + shock[t]
-        return Series(y[p + burn :], m)
+        return y[p + burn :]
+
+
+@lru_cache(maxsize=4096)  # models are hashable; generate() checks the same model when drawing and simulating
+def is_stationary(model: MARModel) -> bool:
+    """Second-order stationary. One equation: its AR roots lie outside the unit circle (checked
+    per factor, exact); a mixture: ``second_order_radius`` < 1, with a small margin for its tolerance."""
+    if len(model.components) == 1:
+        c = model.components[0]
+        roots = np.roots(np.r_[1.0, -np.asarray(c.ar, float)][::-1]) if np.any(c.ar) else np.array([np.inf])
+        return bool(np.all(np.abs(roots) > 1) and abs(c.seasonal_coef) < 1)
+    w, _, _, coefs = model.arrays()
+    return second_order_radius(w, coefs) < 0.999

@@ -5,24 +5,35 @@ one interface.
 
 ```python
 from generators import KernelSynth
+from generators.kernel_synth import RBF, Periodic
 
 gen = KernelSynth()
-series = gen.generate(100, length=(256, 2048), seed=0)   # list[Series]; .values, .params
-df = gen.generate_frame(100, length=512, seed=0, freq="h")  # unique_id, ds, y
+s = gen.generate(length=512, seed=7)          # same series every time for (512, 7)
+s.values, s.params                            # the values, and the kernel that made them
+gen.generate_from(RBF(10.0) + 0.5 * Periodic(24.0, 1.0) * RBF(200.0), 512, seed=7)  # your own kernel
+gen.generate_many(100, length=(256, 2048), seed=0)   # series i = generate(length_i, (0, i))
+gen.generate_frame(100, length=512, seed=0, freq="h")  # unique_id, ds, y
 ```
 
 ## The interface (`generators/base.py`)
 
-A generator subclasses `Generator` and implements one method:
+A generator never holds a length; length is an argument, and nothing it draws depends on it.
 
-```python
-def sample(self, length: int, rng: np.random.Generator) -> Series
-```
+| Method | |
+|---|---|
+| `generate(length, seed)` | One series, identical every time for the same (length, seed). |
+| `generate_from(params, length, seed)` | The same, for a model you give it. `generate` is `generate_from(sample_params(...), length, seed)`. |
+| `params_to_dict` / `params_from_dict` | Params as JSON-ready data, and back. |
+| `param_schema()` | Every params class with its fields and types, e.g. to build input fields on a diagnostics page. |
 
-returning exactly `length` finite float64 values, drawing all randomness from `rng`, and
-never mutating its own configuration. `generate` and `generate_frame` are shared: series
-`i` is seeded by `(seed, i)` alone, so runs reproduce and can be split across workers.
-`tests/test_interface.py` checks every generator in `generators.REGISTRY` against this.
+A seed splits into a params stream and a noise stream, so re-simulating edited params with the
+same seed keeps the same noise. A subclass implements `sample_params(rng)`, `simulate(params,
+length, rng)` and `param_types`; `tests/test_interface.py` checks every generator in
+`generators.REGISTRY` against the contract.
+
+Params: KernelSynth's are the composed kernel (a tree of `Sum`, `Product`, `Scaled` and the
+base kernels); MAR's are a `MARModel`, a list of `Component` equations
+`y_t = intercept + sum_i ar_i y_{t-i} + noise_scale e_t` with an optional seasonal factor.
 
 ## Generators
 

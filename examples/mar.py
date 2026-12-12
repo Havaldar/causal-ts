@@ -10,7 +10,7 @@ import matplotlib.pyplot as plt
 from generators import MAR
 
 fig, axes = plt.subplots(4, 2, figsize=(14, 11))
-for ax, s in zip(axes.flat, MAR().generate(8, 1024, seed=7)):
+for ax, s in zip(axes.flat, MAR().generate_many(8, 1024, seed=7)):
     ax.plot(s.values, lw=0.8)
     ax.set_title(repr(s.params), fontsize=8)
 fig.tight_layout()

@@ -22,8 +22,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from ..base import Generator, Series
-from .kernels import RBF, Kernel, Matern, Periodic, RationalQuadratic, White
+from ..base import Generator
+from .kernels import RBF, Kernel, Matern, Periodic, Product, RationalQuadratic, Scaled, Sum, White
 
 # "*_ls", "*_amp", "period_range": log-uniform (lo, hi). "periodic_ls", "matern_nu": uniform.
 # Amplitudes are variance weights; the composed kernel is rescaled to unit variance, so only
@@ -117,9 +117,13 @@ def sample_gp(kernel: Kernel, length: int, rng: np.random.Generator, max_doublin
 
 
 class KernelSynth(Generator):
-    """Compose a stationary kernel with the grammar, then draw one exact GP sample of it."""
+    """Compose a stationary kernel with the grammar, then draw one exact GP sample of it.
+
+    Params are the composed kernel (a tree of the classes in ``param_types``).
+    """
 
     name = "kernel_synth"
+    param_types = {c.__name__: c for c in (Sum, Product, Scaled, RBF, RationalQuadratic, Matern, Periodic, White)}
 
     def __init__(self, prior: dict | None = None, grammar: dict | None = None,
                  terminals: dict | None = None, max_terms: int = 5):
@@ -146,6 +150,8 @@ class KernelSynth(Generator):
             k = self.sample_kernel(rng, rule, depth)
         return (1 / k(np.zeros(1))[0]) * k if symbol == "Series" else k
 
-    def sample(self, length: int, rng: np.random.Generator) -> Series:
-        kernel = self.sample_kernel(rng)
-        return Series(sample_gp(kernel, length, rng), kernel)
+    def sample_params(self, rng: np.random.Generator) -> Kernel:
+        return self.sample_kernel(rng)
+
+    def simulate(self, params: Kernel, length: int, rng: np.random.Generator) -> np.ndarray:
+        return sample_gp(params, length, rng)

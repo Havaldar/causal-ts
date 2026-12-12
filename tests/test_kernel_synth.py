@@ -6,7 +6,7 @@ from generators.kernel_synth import RBF, KernelSynth, Matern, Periodic, Rational
 def test_kernels_normalised():
     gen, rng = KernelSynth(), np.random.default_rng(0)
     for _ in range(200):
-        assert np.isclose(gen.sample_kernel(rng)(np.zeros(1))[0], 1.0)
+        assert np.isclose(gen.sample_params(rng)(np.zeros(1))[0], 1.0)
 
 
 def test_matern_limits():
@@ -34,7 +34,7 @@ def test_grammar_kernels_embed_exactly():
     """Every composed kernel decays, so one circulant draw needs no clipping."""
     gen, rng = KernelSynth(), np.random.default_rng(2)
     for _ in range(300):
-        k, m = gen.sample_kernel(rng), 2048
+        k, m = gen.sample_params(rng), 2048
         while True:
             lam = np.fft.hfft(k(np.arange(m // 2 + 1, dtype=float)), m)
             if lam.min() >= -1e-8 * lam.max():
@@ -43,7 +43,15 @@ def test_grammar_kernels_embed_exactly():
             assert m <= 2**20, k
 
 
+def test_kernel_as_params():
+    """A hand-written kernel is a valid params object: same seed, same noise, different kernel."""
+    gen = KernelSynth()
+    a = gen.generate_from(RBF(5.0), 256, seed=1).values
+    b = gen.generate_from(RBF(5.0) + 0.0 * Periodic(24.0, 1.0) * RBF(100.0), 256, seed=1).values
+    assert np.allclose(a, b)
+
+
 def test_overrides_do_not_leak():
     a = KernelSynth(grammar={"Term": [("Trend", 1.0)]})
     assert KernelSynth().grammar["Term"] != a.grammar["Term"]
-    assert "Seasonal" not in repr(a.sample_kernel(np.random.default_rng(0)))
+    assert "Periodic" not in repr(a.sample_params(np.random.default_rng(0)))

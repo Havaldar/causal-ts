@@ -21,8 +21,7 @@ def main(name, plot=False):
     data, w = load()
     target = Target(data, w)
     real = [features(d["y"]) for d in data]
-    rng = np.random.default_rng(0)
-    synth = [features(gen.sample(len(d["y"]), rng).values) for d in data]
+    synth = [features(gen.generate(len(d["y"]), (0, i)).values) for i, d in enumerate(data)]
     report(real, synth, w)
     for label, fs, wt in (("real", real, w), ("synth", synth, np.ones(len(synth)))):
         top = collections.Counter()
@@ -33,10 +32,10 @@ def main(name, plot=False):
     mean, sd, _ = target.score(gen)
     print(f"held-out loss {mean:.4f} +- {sd:.4f}")
     if plot:
-        _plot(gen, data, w, rng, Path(__file__).parent / f"real_vs_{name}.png")
+        _plot(gen, data, w, Path(__file__).parent / f"real_vs_{name}.png")
 
 
-def _plot(gen, data, w, rng, path):
+def _plot(gen, data, w, path):
     """Real series (left) next to a synthetic one of the same length (right)."""
     import matplotlib.pyplot as plt
 
@@ -44,7 +43,7 @@ def _plot(gen, data, w, rng, path):
     fig, axes = plt.subplots(10, 2, figsize=(16, 20))
     for (left, right), i in zip(axes, picks):
         y = data[i]["y"][-512:]
-        s = gen.sample(len(y), rng)
+        s = gen.generate(len(y), (1, int(i)))
         for ax, v, title in ((left, y, data[i]["task"]), (right, s.values, repr(s.params))):
             ax.plot((v - v.mean()) / v.std(), lw=0.7)
             ax.set_title(title, fontsize=7)

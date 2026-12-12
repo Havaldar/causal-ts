@@ -1,6 +1,8 @@
 import numpy as np
 
-from generators.mar import MAR, MARModel, pacf_to_ar, second_order_radius
+import pytest
+
+from generators.mar import MAR, Component, MARModel, is_stationary, pacf_to_ar, second_order_radius
 
 
 def test_pacf_gives_stationary_ar():
@@ -20,24 +22,33 @@ def test_second_order_radius_matches_kronecker():
         assert np.isclose(second_order_radius(w, coefs, iters=3000, tol=1e-12), exact, rtol=1e-3)
 
 
-def test_stationary_mean_and_prefix_equivalence():
-    """A fixed model: the series mean matches the mixture mean, and short draws match long prefixes."""
-    model = MARModel(weights=np.array([0.7, 0.3]), intercepts=np.array([1.0, -2.0]), noise_scales=np.array([0.5, 1.5]),
-                     coefs=np.array([[0.6, -0.2], [0.3, 0.0]]), innovation="normal")
+MODEL = MARModel((Component(0.7, 1.0, 0.5, (0.6, -0.2)), Component(0.3, -2.0, 1.5, (0.3,))))
+
+
+def test_stationary_mean():
+    mean = (0.7 * 1.0 - 0.3 * 2.0) / (1 - 0.7 * 0.4 - 0.3 * 0.3)
+    x = np.stack([MAR().generate_from(MODEL, 8, seed=i).values for i in range(4000)])
+    assert np.abs(x.mean(0) - mean).max() < 0.1
+
+
+def test_prefix_is_exact():
     gen = MAR()
-    gen.sample_model = lambda rng: model
-    rng = np.random.default_rng(2)
-    mean = model.weights @ model.intercepts / (1 - model.weights @ model.coefs.sum(1))
-    short = np.stack([gen.sample(8, rng).values for _ in range(4000)])
-    long = np.stack([gen.sample(800, rng).values[:8] for _ in range(4000)])
-    for x in (short, long):
-        assert np.abs(x.mean(0) - mean).max() < 0.1
-    # variance ~3.6: each entry has standard error ~0.1 at 4000 draws, so 0.4 is ~3 sd of the difference
-    assert np.abs(np.cov(short.T) - np.cov(long.T)).max() < 0.4
+    for seed in range(5):
+        long = gen.generate(1000, seed)
+        assert np.array_equal(gen.generate(37, seed).values, long.values[:37])
+
+
+def test_seasonal_factor_expands():
+    c = Component(1.0, 0.0, 1.0, (0.5,), seasonal_period=4, seasonal_coef=0.8)
+    assert np.allclose(c.coefs(), [0.5, 0, 0, 0.8, -0.4])  # (1 - 0.5B)(1 - 0.8B^4)
+
+
+def test_rejects_nonstationary_params():
+    with pytest.raises(ValueError):
+        MAR().generate_from(MARModel((Component(1.0, 0.0, 1.0, (1.1,)),)), 10, seed=0)
 
 
 def test_sampled_models_are_second_order_stationary():
     gen, rng = MAR(), np.random.default_rng(3)
     for _ in range(100):
-        m = gen.sample_model(rng)
-        assert len(m.weights) == 1 or second_order_radius(m.weights, m.coefs) < 0.999
+        assert is_stationary(gen.sample_params(rng))

@@ -61,8 +61,7 @@ class Target:
         lengths = self.lengths(n, seed=5)
         runs = []
         for s in seeds:
-            rng = np.random.default_rng(s)
-            fs = [features(generator.sample(m, rng).values) for m in lengths]
+            fs = [features(generator.generate(m, (s, i)).values) for i, m in enumerate(lengths)]
             runs.append((self.loss(fs)[0], {k: float(np.median([f[k] for f in fs])) for k in KEYS}))
         losses = [r[0] for r in runs]
         return float(np.mean(losses)), float(np.std(losses)), runs[0][1]
