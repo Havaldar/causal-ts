@@ -61,21 +61,55 @@ def test_any_gate_is_stable():
 
 
 def test_sampled_series_stay_bounded():
+    """Stationary series stay near their mean; integrated ones have bounded increments
+    (in standard deviations of y, plus the drift)."""
     gen = MAR()
     for i in range(400):
         s = gen.generate(2048, (7, i))
-        mean, var = s.params.moments()
-        assert np.abs(s.values - mean).max() < 100 * np.sqrt(var)
+        m = s.params
+        if m.integration == "none":
+            mean, var = m.moments()
+            assert np.abs(s.values - mean).max() < 100 * np.sqrt(var)
+        else:
+            step = m.stationary(s.values) / (m.log_vol if m.integration == "exp_cumsum" else 1)
+            assert np.abs(step).max() < 100
+
+
+def test_exponentiated_series_stay_finite_and_positive():
+    """The drift is bounded (|d| <= 0.15 sd, log_vol <= 0.02: at most 0.003 of log level a
+    step), so even at 100k steps the log level stays far from exp's overflow at 709."""
+    gen = MAR({"integration": {"exp_cumsum": 1.0}})
+    for i in range(200):
+        x = gen.generate(100_000, (10, i)).values
+        assert x.min() > 0 and np.abs(np.log(x)).max() < 500
 
 
 @pytest.mark.parametrize("mixing", [Independent(), Segments(50.0, 0.2), Softmax(((2.0, 0.0), (-2.0, 1.0)))],
                          ids=lambda m: type(m).__name__)
 @pytest.mark.parametrize("volatility", [Constant(), GJR(0.05, 0.15, 0.8), StochVol(0.95, 0.3)], ids=lambda v: type(v).__name__)
-def test_prefix_is_exact(mixing, volatility):
+@pytest.mark.parametrize("integration", ["none", "cumsum", "exp_cumsum"])
+def test_prefix_is_exact(mixing, volatility, integration):
     gen = MAR()
-    model = MARModel(CORE, mixing, volatility, shared_ar=(0.5,), seasonal_period=7, seasonal_coef=0.5)
+    model = MARModel(CORE, mixing, volatility, shared_ar=(0.5,), seasonal_period=7, seasonal_coef=0.5,
+                     integration=integration, drift=0.05, log_vol=0.01)
     long = gen.generate_from(model, 1000, seed=5).values
     assert np.array_equal(gen.generate_from(model, 37, seed=5).values, long[:37])
+
+
+@pytest.mark.parametrize("mixing", [Independent(), Segments(50.0, 0.2), Softmax(((2.0, 0.0), (-2.0, 1.0)))],
+                         ids=lambda m: type(m).__name__)
+def test_integration_wraps_the_stationary_series(mixing):
+    """Undoing the integration gives back the stationary series' deviations from its regime
+    mean, scaled to sd units, plus the drift; the regime means themselves add no trend."""
+    gen = MAR()
+    base = MARModel(CORE, mixing, GJR(0.05, 0.15, 0.8), shared_ar=(0.5,))
+    for integration, scale in (("cumsum", 1.0), ("exp_cumsum", 0.01)):
+        model = MARModel(CORE, mixing, GJR(0.05, 0.15, 0.8), shared_ar=(0.5,), integration=integration,
+                         drift=0.05, log_vol=0.01)
+        steps = model.stationary(gen.generate_from(model, 20_000, seed=3).values) / scale
+        y = gen.generate_from(base, 20_000, seed=3).values
+        assert np.corrcoef(steps, y[1:])[0, 1] > 0.3  # the same path, less its regime means (which vary a lot here)
+        assert abs(steps.mean() - 0.05) < 0.05 and 0.3 < steps.std() < 1.5  # drift, in sd units of y
 
 
 def test_segments_are_contiguous_mixes():
@@ -100,7 +134,10 @@ def test_softmax_regime_follows_the_state():
     MARModel(CORE, volatility=TGARCH(0.5, 0.5, 0.9)),
     MARModel(CORE, Softmax(((1.0,),))),
     MARModel(CORE, innovation="t", t_df=2.0),
-], ids=["core_not_contracting", "shared_ar", "seasonal", "garch", "tgarch", "gate_shape", "t_df"])
+    MARModel(CORE, integration="twice"),
+    MARModel(CORE, integration="exp_cumsum", log_vol=0.0),
+], ids=["core_not_contracting", "shared_ar", "seasonal", "garch", "tgarch", "gate_shape", "t_df", "integration",
+        "log_vol"])
 def test_rejects_bad_params(model):
     with pytest.raises(ValueError):
         MAR().generate_from(model, 10, seed=0)

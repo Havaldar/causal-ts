@@ -10,6 +10,13 @@ def acf(y, max_lag):
     return r / r[0]
 
 
+def stationary(series):
+    """A generated series in the form the real corpora are in: undo any integration its params
+    record (MARModel.stationary), otherwise the values as they are."""
+    undo = getattr(series.params, "stationary", None)
+    return undo(series.values) if undo else series.values
+
+
 def features(y):
     y = (y - y.mean()) / y.std()
     n = len(y)

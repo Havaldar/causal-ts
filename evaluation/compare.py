@@ -14,7 +14,7 @@ import numpy as np
 from generators import REGISTRY
 
 from . import econ, fev
-from .features import features, report
+from .features import features, report, stationary
 from .score import ECON_ATOMS, ECON_KEYS, SEASON_ACF, Target
 
 CORPORA = {"fev": (fev.load, {}), "econ": (econ.load, {"keys": ECON_KEYS, "atoms": ECON_ATOMS})}
@@ -26,7 +26,7 @@ def main(name, corpus="fev", plot=False):
     data, w = load()
     target = Target(data, w, **target_args)
     real = [features(d["y"]) for d in data]
-    synth = [features(gen.generate(len(d["y"]), (0, i)).values) for i, d in enumerate(data)]
+    synth = [features(stationary(gen.generate(len(d["y"]), (0, i)))) for i, d in enumerate(data)]
     report(real, synth, w)
     for label, fs, wt in (("real", real, w), ("synth", synth, np.ones(len(synth)))):
         top = collections.Counter()
@@ -48,8 +48,8 @@ def _plot(gen, data, w, path):
     fig, axes = plt.subplots(10, 2, figsize=(16, 20))
     for (left, right), i in zip(axes, picks):
         y = data[i]["y"][-512:]
-        s = gen.generate(len(y), (1, int(i)))
-        for ax, v, title in ((left, y, data[i]["task"]), (right, s.values, repr(s.params))):
+        s = gen.generate(len(y) + 1, (1, int(i)))  # +1: undoing an integration drops a point
+        for ax, v, title in ((left, y, data[i]["task"]), (right, stationary(s), repr(s.params))):
             ax.plot((v - v.mean()) / v.std(), lw=0.7)
             ax.set_title(textwrap.shorten(title, 190), fontsize=7)
             ax.tick_params(labelsize=6)

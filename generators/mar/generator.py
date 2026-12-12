@@ -25,7 +25,7 @@ Ranges follow Nixtla's defaults unless commented otherwise; none are fitted to d
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
 import numpy as np
@@ -97,7 +97,19 @@ PRIOR = {
     # several half-lives. The seasonal factor is started from its stationary level instead
     # (see simulate), since its memory can be thousands of steps.
     "burn_in": 200, "burn_in_per_lag": 5,
+    # Integration, by hand: a third of series are the stationary output itself, a third its
+    # cumulative sum (a level, like an index or a stock of something), a third the exponential
+    # of that (a price: the output read as log returns). Before summing, y is centred on its
+    # mean given the regimes (MARModel.integrate), scaled by its exact standard deviation, and
+    # given a drift d ~ N(0, 0.05^2) per step in standard deviations, clipped to +-0.15: over
+    # a few hundred steps the trend is visible but rarely swamps the noise. Exponentiated
+    # series scale the summed path by a per-step log volatility LogU(0.003, 0.02): from a
+    # quiet monthly macro series to a volatile daily stock (~2% a day).
+    "integration": {"none": 1 / 3, "cumsum": 1 / 3, "exp_cumsum": 1 / 3},
+    "drift_scale": 0.05, "drift_max": 0.15, "log_vol": (0.003, 0.02),
 }
+
+INTEGRATIONS = ("none", "cumsum", "exp_cumsum")
 
 
 @dataclass(frozen=True)
@@ -113,6 +125,31 @@ class MARModel:
     shared_ar: tuple[float, ...] = ()
     seasonal_period: int = 0
     seasonal_coef: float = 0.0
+    integration: str = "none"  # none, cumsum or exp_cumsum (see integrate)
+    drift: float = 0.0         # per step, in standard deviations of y, added before summing
+    log_vol: float = 0.0       # exp_cumsum: standard deviation of one log increment
+
+    def integrate(self, y: np.ndarray, regime_mean: np.ndarray) -> np.ndarray:
+        """y as is, or x = cumsum((y - regime_mean) / sd + drift), or exp(log_vol * x).
+
+        regime_mean is y's exact mean given the regimes drawn so far (the recursion without
+        noise). Subtracting it, not y's overall mean, keeps regimes' level differences from
+        becoming trends: under segment or softmax mixing a stretch can sit several standard
+        deviations off the overall mean for hundreds of steps, which summed is a steep
+        straight line and exponentiated overflows. Regimes still shape the increments'
+        volatility, persistence and tails; the trend is the drift alone, so it is bounded.
+        sd is y's exact standard deviation, a fixed scale; both are the same at every length,
+        so prefixes stay exact."""
+        if self.integration == "none":
+            return y
+        x = np.cumsum((y - regime_mean) / np.sqrt(self.moments()[1]) + self.drift)
+        return x if self.integration == "cumsum" else np.exp(self.log_vol * x)
+
+    def stationary(self, x: np.ndarray) -> np.ndarray:
+        """Undo the integration up to scale and shift: differences, or log differences."""
+        if self.integration == "none":
+            return x
+        return np.diff(x) if self.integration == "cumsum" else np.diff(np.log(x))
 
     def moments(self) -> tuple[float, float]:
         """Exact (mean, variance) of y with independent regime draws (ar.moments)."""
@@ -121,8 +158,9 @@ class MARModel:
     def __repr__(self):
         parts = [f"{c.weight:.2f}:AR({len(c.ar)})" for c in self.components]
         shared = (f" | AR({len(self.shared_ar)})" if self.shared_ar else "") + (f" S{self.seasonal_period}" if self.seasonal_period else "")
+        integrated = {"none": "", "cumsum": "; cumsum", "exp_cumsum": "; exp cumsum"}[self.integration]
         return (f"MAR({', '.join(parts)}{shared}; {type(self.mixing).__name__}, "
-                f"{type(self.volatility).__name__}, {self.innovation})")
+                f"{type(self.volatility).__name__}, {self.innovation}{integrated})")
 
 
 def abs_moment(innovation: str, t_df: float) -> float:
@@ -152,6 +190,9 @@ def check(model: MARModel) -> None:
             raise ValueError(f"{c}: need weight > 0, noise_scale >= 0 and sum |ar| < 1")
     if not is_stationary_ar(model.shared_ar) or not abs(model.seasonal_coef) < 1 or model.seasonal_period < 0:
         raise ValueError(f"{model}: shared AR must be stationary, |seasonal_coef| < 1, seasonal_period >= 0")
+    if model.integration not in INTEGRATIONS or not np.isfinite(model.drift) or (
+            model.integration == "exp_cumsum" and not model.log_vol > 0):
+        raise ValueError(f"integration must be one of {INTEGRATIONS}, drift finite, log_vol > 0 for exp_cumsum")
     if isinstance(model.mixing, mx.Softmax) and np.shape(model.mixing.coefs)[0] != len(model.components):
         raise ValueError("Softmax.coefs needs one row per component")
 
@@ -170,6 +211,7 @@ def _run(n, pad, regime, gate, logw, u01, coefs, c, sigma, e, shared, period, ph
     gate.shape[1] == 0 means the regime comes from ``regime``; otherwise from softmax(logw + gate z)."""
     k_count, p, q, pa = coefs.shape[0], coefs.shape[1], gate.shape[1], shared.size
     u, v, y = np.full(pad + n, mu_u), np.full(pad + n, mu_v), np.full(pad + n, y_mean)
+    mu, mv, my = u.copy(), v.copy(), y.copy()  # the same recursion without noise: E[y | regimes so far]
     g = np.empty(k_count)
     init = 1 / np.sqrt(1 - phi_s * phi_s)
     for t in range(n):
@@ -186,21 +228,23 @@ def _run(n, pad, regime, gate, logw, u01, coefs, c, sigma, e, shared, period, ph
             while acc < target and k < k_count - 1:
                 k += 1
                 acc += g[k]
-        ut = c[k] + sigma[k] * e[t]
+        ut, mut = c[k] + sigma[k] * e[t], c[k]
         for l in range(p):
             ut += coefs[k, l] * u[i - 1 - l]
-        u[i] = ut
-        vt = ut
+            mut += coefs[k, l] * mu[i - 1 - l]
+        u[i], mu[i] = ut, mut
+        vt, mvt = ut, mut
         for l in range(pa):
             vt += shared[l] * v[i - 1 - l]
-        v[i] = vt
+            mvt += shared[l] * mv[i - 1 - l]
+        v[i], mv[i] = vt, mvt
         if period == 0:
-            y[i] = vt
+            y[i], my[i] = vt, mvt
         elif t < season_start:  # stationary start of the seasonal factor: each phase is an AR(1) in Phi
-            y[i] = y_mean + (vt - mu_v) * init
+            y[i], my[i] = y_mean + (vt - mu_v) * init, y_mean + (mvt - mu_v) * init
         else:
-            y[i] = phi_s * y[i - period] + vt
-    return y[pad:]
+            y[i], my[i] = phi_s * y[i - period] + vt, phi_s * my[i - period] + mvt
+    return y[pad:], my[pad:]
 
 
 class MAR(Generator):
@@ -230,8 +274,14 @@ class MAR(Generator):
         if rng.random() < pr["seasonal_prob"]:
             period, phi_s = int(vol.pick(rng, pr["calendar_periods"])), float(rng.uniform(*pr["seasonal_coef"]))
         innovation = vol.pick(rng, pr["innovations"])
-        return MARModel(tuple(comps), mx.sample(rng, pr, k), vol.sample(rng, pr), innovation,
-                        float(rng.uniform(*pr["t_df"])) if innovation == "t" else 0.0, shared, period, phi_s)
+        model = MARModel(tuple(comps), mx.sample(rng, pr, k), vol.sample(rng, pr), innovation,
+                         float(rng.uniform(*pr["t_df"])) if innovation == "t" else 0.0, shared, period, phi_s)
+        integration = vol.pick(rng, pr["integration"])
+        if integration == "none":
+            return model
+        log_vol = float(np.exp(rng.uniform(*np.log(pr["log_vol"])))) if integration == "exp_cumsum" else 0.0
+        return replace(model, integration=integration, drift=float(np.clip(rng.normal(0, pr["drift_scale"]), -pr["drift_max"], pr["drift_max"])),
+                       log_vol=log_vol)
 
     def simulate(self, params: MARModel, length: int, rng: np.random.Generator) -> np.ndarray:
         check(params)
@@ -253,6 +303,6 @@ class MAR(Generator):
             gate, regime = np.zeros((len(w), 0)), params.mixing.regimes(w, u01, mix_rng)
             y_mean, y_var = mu_v / (1 - params.seasonal_coef), 1.0
         pad = max(coefs.shape[1], shared.size, gate.shape[1], 1)
-        y = _run(n, pad, regime, gate, np.log(w), u01, coefs, c, sigma, e, shared, params.seasonal_period,
+        y, regime_mean = _run(n, pad, regime, gate, np.log(w), u01, coefs, c, sigma, e, shared, params.seasonal_period,
                  params.seasonal_coef, mu_u, mu_v, y_mean, np.sqrt(y_var), core_burn)
-        return y[burn:]
+        return params.integrate(y[burn:], regime_mean[burn:])

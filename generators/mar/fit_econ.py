@@ -16,7 +16,7 @@ from pathlib import Path
 import numpy as np
 
 from evaluation.econ import load
-from evaluation.features import features
+from evaluation.features import features, stationary
 from evaluation.score import ECON_ATOMS, ECON_KEYS, Target
 from evaluation.search import nice, search
 
@@ -79,7 +79,7 @@ def current():
 
 def evaluate(t):
     gen = MAR(prior(t))  # common random numbers: every candidate uses seeds (1, i)
-    return TARGET.loss([features(gen.generate(n, (1, i)).values) for i, n in enumerate(LENGTHS)]), t
+    return TARGET.loss([features(stationary(gen.generate(n, (1, i)))) for i, n in enumerate(LENGTHS)]), t
 
 
 if __name__ == "__main__":
