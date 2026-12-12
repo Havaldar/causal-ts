@@ -32,15 +32,17 @@ length, rng)` and `param_types`; `tests/test_interface.py` checks every generato
 `generators.REGISTRY` against the contract.
 
 Params: KernelSynth's are the composed kernel (a tree of `Sum`, `Product`, `Scaled` and the
-base kernels); MAR's are a `MARModel`, a list of `Component` equations
-`y_t = intercept + sum_i ar_i y_{t-i} + noise_scale e_t` with an optional seasonal factor.
+base kernels); MAR's are a `MARModel`: a list of `Component` equations
+`y_t = intercept + sum_i ar_i y_{t-i} + noise_scale e_t` (optional seasonal factor), a mixing
+scheme (`Independent`, `Segments`, `Softmax`) and a volatility model (`Constant`, `ARCH`, `GARCH`,
+`GJR`, `TGARCH`, `StochVol`).
 
 ## Generators
 
 | Name | What it is |
 |---|---|
 | `kernel_synth` | Stationary KernelSynth: a probabilistic grammar composes a Gaussian-process kernel from continuous priors, then one exact FFT draw. Length-agnostic: a prefix of a long sample is distributed like a short one. Priors fitted to fev. |
-| `mar` | Mixture autoregressive (Wong & Li 2000), after Nixtla SynForecast's `MARGenerator`: per-step regime switching between stationary AR components, optional seasonal factor, normal / t / Laplace innovations. Mixture checked second-order stationary. Nixtla's defaults, not yet fitted. |
+| `mar` | Mixture autoregressive (Wong & Li 2000), after Nixtla SynForecast's `MARGenerator`. Regimes chosen independently each step, by contiguous segments with their own mix, or by a softmax of the recent standardised values; shocks with constant, ARCH, GARCH, GJR, TGARCH or stochastic volatility; normal / t / Laplace innovations; optional seasonal factor. Exact paths are prefix-consistent. Not yet fitted. |
 
 ## Evaluation against fev (`evaluation/`)
 

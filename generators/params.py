@@ -35,7 +35,11 @@ def from_dict(data, types: dict[str, type]):
 
 
 def _field(value, hint):
-    return tuple(value) if isinstance(value, list) and typing.get_origin(hint) is tuple else value
+    """Lists back to tuples where the field is a tuple, nested ones included."""
+    if isinstance(value, list) and typing.get_origin(hint) is tuple:
+        inner = typing.get_args(hint)[0]
+        return tuple(_field(v, inner) for v in value)
+    return value
 
 
 def schema(types: dict[str, type]) -> dict[str, dict[str, str]]:
