@@ -2,7 +2,8 @@
 
 from .base import Generator, Series
 from .kernel_synth import KernelSynth
+from .mar import MAR
 
-REGISTRY: dict[str, type[Generator]] = {g.name: g for g in (KernelSynth,)}
+REGISTRY: dict[str, type[Generator]] = {g.name: g for g in (KernelSynth, MAR)}
 
-__all__ = ["Generator", "Series", "KernelSynth", "REGISTRY"]
+__all__ = ["Generator", "Series", "KernelSynth", "MAR", "REGISTRY"]

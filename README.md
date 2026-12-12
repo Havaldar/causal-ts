@@ -29,6 +29,7 @@ never mutating its own configuration. `generate` and `generate_frame` are shared
 | Name | What it is |
 |---|---|
 | `kernel_synth` | Stationary KernelSynth: a probabilistic grammar composes a Gaussian-process kernel from continuous priors, then one exact FFT draw. Length-agnostic: a prefix of a long sample is distributed like a short one. Priors fitted to fev. |
+| `mar` | Mixture autoregressive (Wong & Li 2000), after Nixtla SynForecast's `MARGenerator`: per-step regime switching between stationary AR components, optional seasonal factor, normal / t / Laplace innovations. Mixture checked second-order stationary. Nixtla's defaults, not yet fitted. |
 
 ## Evaluation against fev (`evaluation/`)
 
