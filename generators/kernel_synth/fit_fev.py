@@ -9,7 +9,6 @@ winner's is optimistic). Writes best_fit.json; copy the result into PRIOR / GRAM
 
 import json
 import sys
-from multiprocessing import Pool
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +16,7 @@ import numpy as np
 from evaluation.features import features
 from evaluation.fev import load
 from evaluation.score import ATOMS, Target
+from evaluation.search import search
 
 from .generator import GRAMMAR, PRIOR, KernelSynth
 
@@ -84,24 +84,10 @@ def evaluate(t):
     return TARGET.loss([features(gen.generate(n, (1, i)).values) for i, n in enumerate(LENGTHS)]), t
 
 
-def draw(rng, centre=None, scale=1.0):
-    """Uniform on the log box, or a log-normal step of ``scale * 0.3`` around ``centre`` (clipped to the box)."""
-    if centre is None:
-        return {k: float(np.exp(rng.uniform(np.log(lo), np.log(hi)))) for k, (lo, hi) in SPACE.items()}
-    return {k: float(np.clip(centre[k] * np.exp(scale * 0.3 * rng.standard_normal()), lo, hi)) for k, (lo, hi) in SPACE.items()}
-
-
 if __name__ == "__main__":
     n_random, n_local = (int(a) for a in sys.argv[1:3]) if len(sys.argv) > 2 else (120, 40)
-    rng = np.random.default_rng(0)
-    with Pool() as pool:
-        best = evaluate(current())
-        print(f"start: loss={best[0][0]:.4f}", flush=True)
-        best = min(pool.map(evaluate, [draw(rng) for _ in range(n_random)]) + [best], key=lambda r: r[0][0])
-        for rnd, scale in enumerate((1.0, 0.6, 0.35)):  # shrinking local refinement around the incumbent
-            best = min(pool.map(evaluate, [draw(rng, best[1], scale) for _ in range(n_local)]) + [best], key=lambda r: r[0][0])
-            print(f"round {rnd}: loss={best[0][0]:.4f} (features {best[0][1]:.4f})", flush=True)
-    mean, sd, med = TARGET.score(build(best[1]))
+    (loss, best), = search(evaluate, SPACE, current(), n_random, n_local)
+    mean, sd, med = TARGET.score(build(best))
     print(f"held-out loss {mean:.4f} +- {sd:.4f}; synthetic medians {med}")
-    json.dump({"search_loss": best[0], "held_out": [mean, sd], "knobs": best[1], "calendar_periods": CALENDAR},
+    json.dump({"search_loss": loss, "held_out": [mean, sd], "knobs": best, "calendar_periods": CALENDAR},
               open(Path(__file__).parent / "best_fit.json", "w"), indent=1)

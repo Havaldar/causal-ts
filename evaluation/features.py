@@ -35,6 +35,12 @@ def features(y):
         season_acf=rs[best] if peaks else 0.0,
         period=best,
         spec_entropy=-(p * np.log(p + 1e-300)).sum() / np.log(len(p)),
+        # Volatility clustering: mean ACF of the squared (standardised) series over lags 1-5;
+        # ~0 for iid noise, 0.1-0.3 for financial returns. Five lags rather than one: steadier.
+        vol_cluster=acf(y * y, 5)[1:].mean(),
+        # Tail weight: log of the (non-excess) kurtosis; log 3 = 1.10 for a Gaussian. The log
+        # keeps a single crash or COVID month from dominating the quantile gaps.
+        log_kurtosis=np.log(np.mean(y**4)),
     )
 
 

@@ -3,5 +3,5 @@ __pycache__/
 .pytest_cache/
 .venv/
 evaluation/data/
-evaluation/fev_train.pkl
+evaluation/*.pkl
 generators/*/best_fit.json

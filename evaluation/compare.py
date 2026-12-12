@@ -1,9 +1,11 @@
-"""Real fev training data vs a generator, on the tasks a stationary GP can model.
+"""Real data vs a generator: feature quantiles, seasonal periods, held-out loss, a plot.
 
-    python -m evaluation.compare kernel_synth [--plot]
+    python -m evaluation.compare kernel_synth [--plot]        # fev tasks a stationary GP can model
+    python -m evaluation.compare mar --corpus econ [--plot]   # stationary economic series
 """
 
 import collections
+import textwrap
 import sys
 from pathlib import Path
 
@@ -11,15 +13,18 @@ import numpy as np
 
 from generators import REGISTRY
 
+from . import econ, fev
 from .features import features, report
-from .fev import load
-from .score import SEASON_ACF, Target
+from .score import ECON_ATOMS, ECON_KEYS, SEASON_ACF, Target
+
+CORPORA = {"fev": (fev.load, {}), "econ": (econ.load, {"keys": ECON_KEYS, "atoms": ECON_ATOMS})}
 
 
-def main(name, plot=False):
+def main(name, corpus="fev", plot=False):
     gen = REGISTRY[name]()
+    load, target_args = CORPORA[corpus]
     data, w = load()
-    target = Target(data, w)
+    target = Target(data, w, **target_args)
     real = [features(d["y"]) for d in data]
     synth = [features(gen.generate(len(d["y"]), (0, i)).values) for i, d in enumerate(data)]
     report(real, synth, w)
@@ -32,7 +37,7 @@ def main(name, plot=False):
     mean, sd, _ = target.score(gen)
     print(f"held-out loss {mean:.4f} +- {sd:.4f}")
     if plot:
-        _plot(gen, data, w, Path(__file__).parent / f"real_vs_{name}.png")
+        _plot(gen, data, w, Path(__file__).parent / f"real_{corpus}_vs_{name}.png")
 
 
 def _plot(gen, data, w, path):
@@ -46,7 +51,7 @@ def _plot(gen, data, w, path):
         s = gen.generate(len(y), (1, int(i)))
         for ax, v, title in ((left, y, data[i]["task"]), (right, s.values, repr(s.params))):
             ax.plot((v - v.mean()) / v.std(), lw=0.7)
-            ax.set_title(title, fontsize=7)
+            ax.set_title(textwrap.shorten(title, 190), fontsize=7)
             ax.tick_params(labelsize=6)
     fig.tight_layout()
     fig.savefig(path, dpi=80)
@@ -54,4 +59,6 @@ def _plot(gen, data, w, path):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], "--plot" in sys.argv)
+    args = sys.argv[1:]
+    corpus = args[args.index("--corpus") + 1] if "--corpus" in args else "fev"
+    main(args[0], corpus, "--plot" in args)

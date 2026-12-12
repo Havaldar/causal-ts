@@ -33,48 +33,67 @@ from numba import njit
 from scipy.special import gammaln
 
 from ..base import Generator
-from ..kernel_synth.generator import PRIOR as KS_PRIOR
 from . import mixing as mx
 from . import volatility as vol
 from .ar import Component, filter_poly, is_stationary_ar, moments, pacf_to_ar, stack
 
 PRIOR = {
-    "max_components": 3, "max_core_order": 5,
-    "weights_concentration": 1.0,  # symmetric Dirichlet: 1 = uniform over the simplex
-    "intercept_scale": 1.0,        # c_k ~ N(0, intercept_scale^2)
-    "noise_scale": (0.1, 2.0),     # sigma_k, log-uniform
+    # Fitted values come from generators/mar/fit_econ.py: a search minimising the distance
+    # between synthetic and real feature distributions on ~970 stationary economic and financial
+    # series (FRED-MD/QD transformed per McCracken & Ng, M4 Finance/Macro log-differences, FRED
+    # daily returns; evaluation/econ.py), then rounded by hand. Held-out loss 0.07 (raw fit 0.067,
+    # the previous hand-set prior 0.57). "fit:" marks a fitted number, "by hand:" a chosen one.
+    "max_components": 3, "max_core_order": 5,  # by hand
+    # fit: 0.2 makes most draws lean on one regime, with others switched in now and then; the
+    # data rarely shows an even blend of several dynamics.
+    "weights_concentration": 0.2,
+    "intercept_scale": 0.5,  # fit (0.54): c_k ~ N(0, 0.5^2), regimes differ in level by about half a shock
+    # fit: sigma_k log-uniform over a 17x range (spread 17 -> 1/sqrt(17)..sqrt(17)). Regimes
+    # that differ a lot in noise level give the tail weight and bursts the returns have.
+    "noise_scale": (0.24, 4.1),
     # Core coefficients: a random direction scaled to sum |phi| = rho ~ U(core_persistence).
-    # By hand: rho < 1 is the stability guarantee; 0.95 keeps the core away from that edge.
-    "core_persistence": (0.0, 0.95),
-    # Shared AR filter, by hand: half the series get one, of order 1-2 (smooth or cyclic memory
-    # the core cannot have), from partial autocorrelations ~ U(-pacf_max, pacf_max); 0.95 keeps
-    # its roots off the unit circle so a few hundred steps of burn-in settle it.
-    "shared_ar_prob": 0.5, "max_shared_order": 2, "pacf_max": 0.95,
-    # Seasonality, by hand: half the series. The period uses KernelSynth's calendar weights,
-    # fitted to fev; Phi ~ U(0.3, 0.95) so the season is visible.
-    "seasonal_prob": 0.5, "calendar_periods": KS_PRIOR["calendar_periods"], "seasonal_coef": (0.3, 0.95),
-    # Innovation law, each standardised to unit variance. Student t: df ~ U(3, 10) (finite
-    # variance, visibly heavier tails than normal).
-    "innovations": {"normal": 0.5, "t": 0.3, "laplace": 0.2}, "t_df": (3, 10),
-    # Volatility models, all by hand (none fitted yet). Persistence ranges are the usual
-    # empirical ones for financial returns (alpha + beta ~ 0.8-0.99, alpha small).
-    "volatility": {"constant": 0.3, "arch": 0.1, "garch": 0.2, "gjr": 0.15, "tgarch": 0.1, "sv": 0.15},
+    # rho < 1 is the stability guarantee. fit: 0.42 - growth rates and returns have short
+    # memory (median lag-1 autocorrelation of the data is ~0), so the core stays weak.
+    "core_persistence": (0.0, 0.42),
+    "core_positive": 0.65,  # fit: mild preference for positive coefficients (momentum over reversal)
+    # Shared AR filter of order 1-2 from partial autocorrelations ~ U(-pacf_max, pacf_max).
+    # fit: rare (6%) but strong (0.88): the few smooth, persistent series (rates, spreads in
+    # differences, monthly macro) need memory the weak core cannot give.
+    "shared_ar_prob": 0.06, "max_shared_order": 2, "pacf_max": 0.88,
+    # Seasonality. fit: only 7% of series - ~89% of the data has no dominant season once
+    # transformed to growth rates. Periods: how often each is the dominant season in the data
+    # (quarterly 4, monthly 12, weekly 52; 5 and 7 for business and calendar days). fit: Phi
+    # ~ U(0.62, 0.92), a season that is clearly visible when present.
+    "seasonal_prob": 0.07, "calendar_periods": {4: 0.33, 12: 0.30, 52: 0.26, 5: 0.05, 7: 0.06},
+    "seasonal_coef": (0.62, 0.92),
+    # Innovation law, each standardised to unit variance. fit: always heavy-tailed, t or
+    # Laplace equally (the data's median kurtosis is ~7, normal is 3). t: df ~ U(3, 10); by
+    # hand 3 rather than the fitted 2.2, which scored the same within noise and keeps the
+    # fourth moment closer to finite.
+    "innovations": {"normal": 0.0, "t": 0.5, "laplace": 0.5}, "t_df": (3, 10),
+    # Volatility models. fit: every series has clustered volatility (the data's squared values
+    # are autocorrelated, median 0.09 over lags 1-5); the five models are equally likely since
+    # these features cannot tell them apart. fit: GARCH and stochastic-volatility persistence
+    # 0.97-0.99, the usual range for daily returns (shocks to volatility last weeks). The
+    # other ranges are by hand, the usual empirical ones (alpha small).
+    "volatility": {"constant": 0.0, "arch": 0.2, "garch": 0.2, "gjr": 0.2, "tgarch": 0.2, "sv": 0.2},
     "arch_order": 3, "arch_persistence": (0.1, 0.7),
-    "garch_persistence": (0.8, 0.99), "garch_alpha_share": (0.05, 0.3),
+    "garch_persistence": (0.97, 0.99), "garch_alpha_share": (0.05, 0.3),
     "gjr_alpha": (0.01, 0.1), "gjr_gamma": (0.02, 0.2),
     "tgarch_alpha": (0.02, 0.2), "tgarch_beta": (0.6, 0.95),
-    "sv_phi": (0.8, 0.99), "sv_sigma": (0.1, 0.5),
-    # Mixing schemes, by hand. Segment lengths 30-1000 steps (log-uniform mean): from a few
-    # weeks of daily data to most of a long window. Concentration 0.1-1: from one regime per
-    # segment to an even mix. Softmax: up to 3 lags, gate coefficients ~ N(0, scale^2) with
-    # scale 0.5-5: from a nearly independent draw to a sharp, threshold-like switch.
-    "mixing": {"independent": 1 / 3, "segments": 1 / 3, "softmax": 1 / 3},
+    "sv_phi": (0.97, 0.99), "sv_sigma": (0.1, 0.5),
+    # Mixing schemes. fit: mostly independent switching (65%), with segments 20% and softmax
+    # 15% - persistent regimes are present in the data but not the rule. By hand: segment
+    # lengths 30-1000 steps (log-uniform mean), concentration 0.1-1 (one regime per segment to
+    # an even mix); softmax up to 3 lags, coefficients ~ N(0, scale^2), scale 0.5-5 (a nearly
+    # independent draw to a sharp, threshold-like switch).
+    "mixing": {"independent": 0.65, "segments": 0.2, "softmax": 0.15},
     "segment_length": (30, 1000), "segment_concentration": (0.1, 1.0),
     "softmax_lags": 3, "softmax_scale": (0.5, 5.0),
-    # Burn-in, by hand: 200 steps plus 5 per lag of the core and shared AR (persistence <= 0.95:
-    # half-life <= ~14 steps per lag), which also covers the volatility models (persistence
-    # <= 0.99: half-life ~70). The seasonal factor is started from its stationary level
-    # instead (see simulate), since its memory can be thousands of steps.
+    # Burn-in, by hand: 200 steps plus 5 per lag of the core and shared AR, plus enough for the
+    # volatility models: persistence <= 0.99 has a half-life of ~70 steps, so 200 + 5/lag is
+    # several half-lives. The seasonal factor is started from its stationary level instead
+    # (see simulate), since its memory can be thousands of steps.
     "burn_in": 200, "burn_in_per_lag": 5,
 }
 
@@ -196,7 +215,8 @@ class MAR(Generator):
         k = int(rng.integers(1, pr["max_components"] + 1))
         comps = []
         for w in rng.dirichlet(np.full(k, pr["weights_concentration"])):
-            direction = rng.uniform(-1, 1, rng.integers(1, pr["max_core_order"] + 1))
+            size = rng.integers(1, pr["max_core_order"] + 1)
+            direction = rng.uniform(0, 1, size) * np.where(rng.random(size) < pr["core_positive"], 1, -1)
             ar = rng.uniform(*pr["core_persistence"]) * direction / np.abs(direction).sum()
             comps.append(Component(float(w), float(rng.normal(0, pr["intercept_scale"])),
                                    float(np.exp(rng.uniform(*np.log(pr["noise_scale"])))), tuple(float(a) for a in ar)))

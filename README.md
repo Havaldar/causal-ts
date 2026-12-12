@@ -43,15 +43,27 @@ base kernels); MAR's are a `MARModel`: a list of `Component` core equations
 | Name | What it is |
 |---|---|
 | `kernel_synth` | Stationary KernelSynth: a probabilistic grammar composes a Gaussian-process kernel from continuous priors, then one exact FFT draw. Length-agnostic: a prefix of a long sample is distributed like a short one. Priors fitted to fev. |
-| `mar` | Mixture autoregressive (Wong & Li 2000), after Nixtla SynForecast's `MARGenerator`: a regime-switching AR core passed through one shared stationary filter (AR and seasonal). Regimes chosen independently each step, by contiguous segments with their own mix, or by a softmax of the recent standardised values; shocks with constant, ARCH, GARCH, GJR, TGARCH or stochastic volatility; normal / t / Laplace innovations. Stable by construction for any switching; exact paths are prefix-consistent; ~1 ms per 2048 points (numba). Not yet fitted. |
+| `mar` | Mixture autoregressive (Wong & Li 2000), after Nixtla SynForecast's `MARGenerator`: a regime-switching AR core passed through one shared stationary filter (AR and seasonal). Regimes chosen independently each step, by contiguous segments with their own mix, or by a softmax of the recent standardised values; shocks with constant, ARCH, GARCH, GJR, TGARCH or stochastic volatility; normal / t / Laplace innovations. Stable by construction for any switching; exact paths are prefix-consistent; ~1 ms per 2048 points (numba). Priors fitted to stationary economic and financial series. |
 
-## Evaluation against fev (`evaluation/`)
+## Evaluation (`evaluation/`)
+
+Two real corpora, each scored by the distance between real and synthetic feature distributions
+(`score.py`; lower is better, held out on fresh seeds).
+
+- **fev** — the fev_bench tasks a stationary GP can model (energy, weather, traffic, ...).
+- **econ** — ~970 stationary economic and financial series: FRED-MD/QD (transformed to
+  stationarity with McCracken & Ng's codes), M4 Finance and Macro (log-differences), and FRED
+  daily markets (log returns of indices, FX, oil; differences of yields, spreads, VIX). Sources
+  are weighted equally. Adds volatility clustering and tail weight to the features.
 
 ```bash
-python -m evaluation.fev                         # download fev_bench (~650 MB), extract training splits
-python -m evaluation.screen                      # which tasks a stationary GP can model
-python -m evaluation.compare kernel_synth --plot # feature quantiles, held-out loss, real vs synthetic plot
-python -m generators.kernel_synth.fit_fev        # refit KernelSynth's priors
+python -m evaluation.fev                              # download fev_bench (~650 MB), extract training splits
+python -m evaluation.screen                           # which fev tasks a stationary GP can model
+python -m evaluation.econ                             # download the econ corpus (~60 MB)
+python -m evaluation.compare kernel_synth --plot      # fev: feature quantiles, held-out loss, plot
+python -m evaluation.compare mar --corpus econ --plot # econ: the same for MAR
+python -m generators.kernel_synth.fit_fev             # refit KernelSynth's priors
+python -m generators.mar.fit_econ                     # refit MAR's priors
 ```
 
 ## Development
