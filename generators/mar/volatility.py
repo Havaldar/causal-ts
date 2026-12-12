@@ -3,9 +3,10 @@
 Every model is parameterised so that the stationary E[e_t^2] = 1: the constant (omega) is
 derived from the other parameters, not a parameter itself. So a component's noise_scale is
 the shock's standard deviation whatever the volatility model, editing a parameter never
-changes the series' overall scale, and the mixture's moments stay exact.
+changes the series' overall scale, and the model's moments stay exact.
 
 Each model is started at its stationary level; the generator's burn-in settles the rest.
+The recursions are compiled with numba.
 """
 
 from __future__ import annotations
@@ -13,7 +14,33 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+from numba import njit
 from scipy.signal import lfilter
+
+
+@njit(cache=True)
+def _garch(z, omega, alpha, gamma, beta):
+    """s_t for h_t = omega + sum_i alpha_i e_{t-i}^2 + gamma 1[e_{t-1} < 0] e_{t-1}^2 + beta h_{t-1}."""
+    q = alpha.size
+    out, past, h = np.empty(z.size), np.ones(q), 1.0
+    for t in range(z.size):
+        h = omega + beta * h + (gamma * past[0] ** 2 if past[0] < 0 else 0.0)
+        for i in range(q):
+            h += alpha[i] * past[i] ** 2
+        out[t] = np.sqrt(h)
+        past[1:] = past[:-1].copy()
+        past[0] = out[t] * z[t]
+    return out
+
+
+@njit(cache=True)
+def _tgarch(z, omega, alpha_pos, alpha_neg, beta, s0):
+    out, s = np.empty(z.size), s0
+    for t in range(z.size):
+        out[t] = s
+        e = s * z[t]
+        s = omega + beta * s + (alpha_pos * e if e > 0 else -alpha_neg * e)
+    return out
 
 
 @dataclass(frozen=True)
@@ -27,17 +54,6 @@ class Constant:
         return np.ones_like(z)
 
 
-def _garch(z, omega, alpha, gamma=0.0, beta=0.0):
-    """s_t for h_t = omega + sum_i alpha_i e_{t-i}^2 + gamma 1[e_{t-1} < 0] e_{t-1}^2 + beta h_{t-1}."""
-    out, past, h = np.empty(len(z)), [1.0] * len(alpha), 1.0
-    for t, zt in enumerate(z.tolist()):  # plain floats: ~10x faster than numpy scalars here
-        h = omega + beta * h + sum(a * e * e for a, e in zip(alpha, past)) + (gamma * past[0] ** 2 if past[0] < 0 else 0.0)
-        s = h**0.5
-        out[t] = s
-        past = [s * zt] + past[:-1]
-    return out
-
-
 @dataclass(frozen=True)
 class ARCH:
     """ARCH(q) (Engle 1982): h_t = omega + sum_i alpha_i e_{t-i}^2."""
@@ -45,11 +61,11 @@ class ARCH:
     alpha: tuple[float, ...]
 
     def check(self, abs_z):
-        if min(self.alpha) < 0 or sum(self.alpha) >= 1:
+        if not self.alpha or min(self.alpha) < 0 or sum(self.alpha) >= 1:
             raise ValueError(f"{self}: need alpha_i >= 0 and sum(alpha) < 1")
 
     def scales(self, z, rng, abs_z):
-        return _garch(z, 1 - sum(self.alpha), self.alpha)
+        return _garch(z, 1 - sum(self.alpha), np.array(self.alpha, float), 0.0, 0.0)
 
 
 @dataclass(frozen=True)
@@ -64,7 +80,7 @@ class GARCH:
             raise ValueError(f"{self}: need alpha, beta >= 0 and alpha + beta < 1")
 
     def scales(self, z, rng, abs_z):
-        return _garch(z, 1 - self.alpha - self.beta, (self.alpha,), beta=self.beta)
+        return _garch(z, 1 - self.alpha - self.beta, np.array([self.alpha]), 0.0, self.beta)
 
 
 @dataclass(frozen=True)
@@ -81,7 +97,8 @@ class GJR:
             raise ValueError(f"{self}: need non-negative coefficients and alpha + gamma/2 + beta < 1")
 
     def scales(self, z, rng, abs_z):
-        return _garch(z, 1 - self.alpha - self.gamma / 2 - self.beta, (self.alpha,), self.gamma, self.beta)
+        omega = 1 - self.alpha - self.gamma / 2 - self.beta
+        return _garch(z, omega, np.array([self.alpha]), self.gamma, self.beta)
 
 
 @dataclass(frozen=True)
@@ -107,12 +124,7 @@ class TGARCH:
         # choose omega so that E s^2 = 1.
         ea, ea2 = self._moments(abs_z)
         omega = 1 / np.sqrt((1 + 2 * ea / (1 - ea)) / (1 - ea2))
-        out, s = np.empty(len(z)), omega / (1 - ea)
-        for t, zt in enumerate(z.tolist()):
-            out[t] = s
-            e = s * zt
-            s = omega + self.beta * s + (self.alpha_pos * e if e > 0 else -self.alpha_neg * e)
-        return out
+        return _tgarch(z, omega, self.alpha_pos, self.alpha_neg, self.beta, omega / (1 - ea))
 
 
 @dataclass(frozen=True)
@@ -138,7 +150,7 @@ TYPES = (Constant, ARCH, GARCH, GJR, TGARCH, StochVol)
 
 
 def sample(rng, pr):
-    """A random volatility model from the prior (may violate its check; the caller redraws)."""
+    """A random volatility model from the prior; all draws pass their check."""
     kind = pick(rng, pr["volatility"])
     if kind == "arch":
         q = int(rng.integers(1, pr["arch_order"] + 1))
@@ -151,8 +163,13 @@ def sample(rng, pr):
         alpha, gamma = rng.uniform(*pr["gjr_alpha"]), rng.uniform(*pr["gjr_gamma"])
         return GJR(float(alpha), float(gamma), float(rng.uniform(*pr["garch_persistence"]) - alpha - gamma / 2))
     if kind == "tgarch":
+        # beta <= 0.95 and alpha <= 0.2: E a^2 <= 0.95^2 + 0.95 * 0.4 * 0.8 + 0.04 = 1.25 is possible,
+        # so shrink beta until E a^2 < 1 (with the largest E|z|, 0.8 for the normal) instead of redrawing.
         neg = rng.uniform(*pr["tgarch_alpha"])
-        return TGARCH(float(rng.uniform(0, neg)), float(neg), float(rng.uniform(*pr["tgarch_beta"])))
+        pos, beta = rng.uniform(0, neg), rng.uniform(*pr["tgarch_beta"])
+        while TGARCH(pos, neg, beta)._moments(np.sqrt(2 / np.pi))[1] >= 0.99:
+            beta *= 0.95
+        return TGARCH(float(pos), float(neg), float(beta))
     if kind == "sv":
         return StochVol(float(rng.uniform(*pr["sv_phi"])), float(rng.uniform(*pr["sv_sigma"])))
     return Constant()

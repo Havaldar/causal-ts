@@ -1,22 +1,24 @@
 """Mixture autoregressive (MAR) series, after Wong & Li (2000) and Nixtla SynForecast's MARGenerator.
 
-At every step one of K AR equations (regimes) is active:
+A switching core, filtered by one shared linear filter (ar.py):
 
-    y_t = c_k + sum_i phi_{k,i} y_{t-i} + sigma_k e_t,     e_t = s_t z_t
+    u_t = c_k + sum_i phi_{k,i} u_{t-i} + sigma_k e_t,      e_t = s_t z_t
+    A(B) (1 - Phi B^s) y_t = u_t
 
-  - which regime is active comes from a mixing scheme (mixing.py): an independent draw each
-    step, contiguous segments with their own mix, or a softmax of the recent values;
-  - the shocks e_t have a volatility model (volatility.py): constant, ARCH, GARCH, GJR,
-    TGARCH or stochastic volatility, each with unit stationary variance, driven by
-    normal, Student t or Laplace z_t;
-  - each equation is stationary by construction (partial autocorrelations in (-1, 1) via
-    Durbin-Levinson), optionally times a seasonal factor (1 - Phi B^s).
+  - which regime k is active comes from a mixing scheme (mixing.py): an independent draw each
+    step, contiguous segments with their own mix, or a softmax of the recent standardised y;
+  - the shocks have a volatility model (volatility.py): constant, ARCH, GARCH, GJR, TGARCH or
+    stochastic volatility, each with unit stationary variance, driven by normal, Student t
+    or Laplace z_t;
+  - stability is guaranteed by construction for every scheme: each core equation has
+    sum |phi| < 1 and the shared filter is stationary (see ar.py for why that suffices).
 
-Nothing depends on the series length. The chain starts at the mixture mean and runs a
-burn-in (set by the model's order, not the length). Shocks, regime draws, volatility noise
-and segments each come from their own stream, one step at a time, so for a given seed the
+Nothing depends on the series length. The chain starts at the model's mean and runs a
+burn-in (set by the model, not the length). Shocks, regime draws, volatility noise and
+segments each come from their own stream, one step at a time, so for a given seed the
 series of length n is exactly the first n points of the series of any longer length.
 Values are not standardised per series: that would tie every point's scale to the length.
+The step loop is compiled with numba.
 
 Ranges follow Nixtla's defaults unless commented otherwise; none are fitted to data yet.
 """
@@ -27,27 +29,30 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 
 import numpy as np
+from numba import njit
 from scipy.special import gammaln
 
 from ..base import Generator
 from ..kernel_synth.generator import PRIOR as KS_PRIOR
 from . import mixing as mx
 from . import volatility as vol
-from .ar import Component, moments, pacf_to_ar, stack, variance_ratio
+from .ar import Component, filter_poly, is_stationary_ar, moments, pacf_to_ar, stack
 
 PRIOR = {
-    "max_components": 3, "max_ar_order": 5,
+    "max_components": 3, "max_core_order": 5,
     "weights_concentration": 1.0,  # symmetric Dirichlet: 1 = uniform over the simplex
     "intercept_scale": 1.0,        # c_k ~ N(0, intercept_scale^2)
     "noise_scale": (0.1, 2.0),     # sigma_k, log-uniform
-    # Partial autocorrelations ~ U(-pacf_max, pacf_max). By hand: 0.95 keeps every root
-    # away from the unit circle, so no component is a near random walk the burn-in can't settle.
-    "pacf_max": 0.95,
-    # Seasonality, by hand: half of the series are seasonal, and then each component carries
-    # the factor with prob 1/2 (so regimes differ in seasonality). The period uses KernelSynth's
-    # calendar weights, fitted to fev; Phi ~ U(0.3, 0.95) so the season is visible.
-    "seasonal_prob": 0.5, "seasonal_component_prob": 0.5,
-    "calendar_periods": KS_PRIOR["calendar_periods"], "seasonal_coef": (0.3, 0.95),
+    # Core coefficients: a random direction scaled to sum |phi| = rho ~ U(core_persistence).
+    # By hand: rho < 1 is the stability guarantee; 0.95 keeps the core away from that edge.
+    "core_persistence": (0.0, 0.95),
+    # Shared AR filter, by hand: half the series get one, of order 1-2 (smooth or cyclic memory
+    # the core cannot have), from partial autocorrelations ~ U(-pacf_max, pacf_max); 0.95 keeps
+    # its roots off the unit circle so a few hundred steps of burn-in settle it.
+    "shared_ar_prob": 0.5, "max_shared_order": 2, "pacf_max": 0.95,
+    # Seasonality, by hand: half the series. The period uses KernelSynth's calendar weights,
+    # fitted to fev; Phi ~ U(0.3, 0.95) so the season is visible.
+    "seasonal_prob": 0.5, "calendar_periods": KS_PRIOR["calendar_periods"], "seasonal_coef": (0.3, 0.95),
     # Innovation law, each standardised to unit variance. Student t: df ~ U(3, 10) (finite
     # variance, visibly heavier tails than normal).
     "innovations": {"normal": 0.5, "t": 0.3, "laplace": 0.2}, "t_df": (3, 10),
@@ -66,36 +71,36 @@ PRIOR = {
     "mixing": {"independent": 1 / 3, "segments": 1 / 3, "softmax": 1 / 3},
     "segment_length": (30, 1000), "segment_concentration": (0.1, 1.0),
     "softmax_lags": 3, "softmax_scale": (0.5, 5.0),
-    # Stability margin, by hand: a mixture whose stationary variance exceeds 1e4 x its shock
-    # variance is a near unit root (e.g. AR(1) with phi = 0.99995); it would need a burn-in
-    # longer than any series and is redrawn.
-    "max_variance_ratio": 1e4,
-    # Softmax gates can destabilise a mixture of stable equations (switching on the state can
-    # pump energy in), and there is no cheap exact test (it is a joint spectral radius). So a
-    # drawn softmax model is test-run for pilot_steps and redrawn if it passes divergence_sd
-    # standard deviations of its analytic baseline; real paths stay far below that (t
-    # innovations with GARCH reach ~20 sd), while divergent ones pass it within a few hundred steps.
-    "pilot_steps": 2000, "divergence_sd": 1e3,
-    # Burn-in, by hand: 200 steps, plus 5 per lag so a long seasonal memory (lag 168) also
-    # settles. The 200 also covers the volatility models (persistence <= 0.99: half-life ~70).
+    # Burn-in, by hand: 200 steps plus 5 per lag of the core and shared AR (persistence <= 0.95:
+    # half-life <= ~14 steps per lag), which also covers the volatility models (persistence
+    # <= 0.99: half-life ~70). The seasonal factor is started from its stationary level
+    # instead (see simulate), since its memory can be thousands of steps.
     "burn_in": 200, "burn_in_per_lag": 5,
 }
 
 
 @dataclass(frozen=True)
 class MARModel:
-    """A mixture of AR equations, how the active one is chosen, and the shocks' volatility."""
+    """Switching core equations, how the active one is chosen, the shocks' volatility, and the
+    shared filter A(B)(1 - seasonal_coef B^seasonal_period) applied to the core's output."""
 
     components: tuple[Component, ...]
     mixing: mx.Independent | mx.Segments | mx.Softmax = field(default_factory=mx.Independent)
     volatility: vol.Constant | vol.ARCH | vol.GARCH | vol.GJR | vol.TGARCH | vol.StochVol = field(default_factory=vol.Constant)
     innovation: str = "normal"  # normal, t or laplace, each with unit variance
     t_df: float = 0.0           # degrees of freedom when innovation == "t"
+    shared_ar: tuple[float, ...] = ()
+    seasonal_period: int = 0
+    seasonal_coef: float = 0.0
+
+    def moments(self) -> tuple[float, float]:
+        """Exact (mean, variance) of y with independent regime draws (ar.moments)."""
+        return moments(self.components, self.shared_ar, self.seasonal_period, self.seasonal_coef)
 
     def __repr__(self):
-        parts = [f"{c.weight:.2f}:AR({len(c.ar)})" + (f"xS{c.seasonal_period}" if c.seasonal_period else "")
-                 for c in self.components]
-        return (f"MAR({', '.join(parts)}; {type(self.mixing).__name__}, "
+        parts = [f"{c.weight:.2f}:AR({len(c.ar)})" for c in self.components]
+        shared = (f" | AR({len(self.shared_ar)})" if self.shared_ar else "") + (f" S{self.seasonal_period}" if self.seasonal_period else "")
+        return (f"MAR({', '.join(parts)}{shared}; {type(self.mixing).__name__}, "
                 f"{type(self.volatility).__name__}, {self.innovation})")
 
 
@@ -117,32 +122,64 @@ def innovations(rng, model: MARModel, n: int) -> np.ndarray:
 
 @lru_cache(maxsize=4096)  # models are hashable; generate() checks the same model when drawing and simulating
 def check(model: MARModel) -> None:
-    """Raise ValueError unless the model is usable.
-
-    Independent mixing: second-order stationary (exact). Segments: every component is
-    stationary on its own (segments fall back to one). Softmax: every component stationary
-    and the gate's baseline mix (coefficients 0) second-order stationary; a state-dependent
-    gate can in principle still destabilise, which this does not rule out.
-    """
+    """Raise ValueError unless the model satisfies the conditions that make it stable (ar.py)."""
     if model.innovation not in ("normal", "t", "laplace") or (model.innovation == "t" and model.t_df <= 2):
         raise ValueError(f"innovation must be normal, laplace or t with df > 2, got {model.innovation}, {model.t_df}")
     model.volatility.check(abs_moment(model.innovation, model.t_df))
-    w, _, _, coefs = stack(model.components)
-    if isinstance(model.mixing, mx.Softmax) and np.shape(model.mixing.coefs)[0] != len(w):
+    for c in model.components:
+        if c.weight <= 0 or c.noise_scale < 0 or sum(abs(a) for a in c.ar) >= 1:
+            raise ValueError(f"{c}: need weight > 0, noise_scale >= 0 and sum |ar| < 1")
+    if not is_stationary_ar(model.shared_ar) or not abs(model.seasonal_coef) < 1 or model.seasonal_period < 0:
+        raise ValueError(f"{model}: shared AR must be stationary, |seasonal_coef| < 1, seasonal_period >= 0")
+    if isinstance(model.mixing, mx.Softmax) and np.shape(model.mixing.coefs)[0] != len(model.components):
         raise ValueError("Softmax.coefs needs one row per component")
-    each = all(c.is_stationary() for c in model.components)
-    mix = variance_ratio(w, coefs) <= PRIOR["max_variance_ratio"]
-    ok = mix if isinstance(model.mixing, mx.Independent) else each and (mix or isinstance(model.mixing, mx.Segments))
-    if not ok:
-        raise ValueError(f"{model} is not stationary")
 
 
-def is_stationary(model: MARModel) -> bool:
+def is_valid(model: MARModel) -> bool:
     try:
         check(model)
         return True
     except ValueError:
         return False
+
+
+@njit(cache=True)
+def _run(n, pad, regime, gate, logw, u01, coefs, c, sigma, e, shared, period, phi_s, mu_u, mu_v, y_mean, y_sd, season_start):
+    """The step loop. Arrays carry ``pad`` leading values at their means so lags never go out of range.
+    gate.shape[1] == 0 means the regime comes from ``regime``; otherwise from softmax(logw + gate z)."""
+    k_count, p, q, pa = coefs.shape[0], coefs.shape[1], gate.shape[1], shared.size
+    u, v, y = np.full(pad + n, mu_u), np.full(pad + n, mu_v), np.full(pad + n, y_mean)
+    g = np.empty(k_count)
+    init = 1 / np.sqrt(1 - phi_s * phi_s)
+    for t in range(n):
+        i = pad + t
+        if q == 0:
+            k = regime[t]
+        else:
+            for j in range(k_count):
+                g[j] = logw[j]
+                for l in range(q):
+                    g[j] += gate[j, l] * (y[i - 1 - l] - y_mean) / y_sd
+            g = np.exp(g - g.max())
+            target, acc, k = u01[t] * g.sum(), g[0], 0
+            while acc < target and k < k_count - 1:
+                k += 1
+                acc += g[k]
+        ut = c[k] + sigma[k] * e[t]
+        for l in range(p):
+            ut += coefs[k, l] * u[i - 1 - l]
+        u[i] = ut
+        vt = ut
+        for l in range(pa):
+            vt += shared[l] * v[i - 1 - l]
+        v[i] = vt
+        if period == 0:
+            y[i] = vt
+        elif t < season_start:  # stationary start of the seasonal factor: each phase is an AR(1) in Phi
+            y[i] = y_mean + (vt - mu_v) * init
+        else:
+            y[i] = phi_s * y[i - period] + vt
+    return y[pad:]
 
 
 class MAR(Generator):
@@ -151,76 +188,49 @@ class MAR(Generator):
     name = "mar"
     param_types = {c.__name__: c for c in (MARModel, Component, *mx.TYPES, *vol.TYPES)}
 
-    def __init__(self, prior: dict | None = None, max_tries: int = 20):
+    def __init__(self, prior: dict | None = None):
         self.prior = {**PRIOR, **(prior or {})}
-        self.max_tries = max_tries  # redraws when a drawn model fails its check
 
     def sample_params(self, rng: np.random.Generator) -> MARModel:
         pr = self.prior
-        for _ in range(self.max_tries):
-            k = int(rng.integers(1, pr["max_components"] + 1))
-            period = int(vol.pick(rng, pr["calendar_periods"])) if rng.random() < pr["seasonal_prob"] else 0
-            comps = []
-            for w in rng.dirichlet(np.full(k, pr["weights_concentration"])):
-                seasonal = period and rng.random() < pr["seasonal_component_prob"]
-                comps.append(Component(
-                    weight=float(w),
-                    intercept=float(rng.normal(0, pr["intercept_scale"])),
-                    noise_scale=float(np.exp(rng.uniform(*np.log(pr["noise_scale"])))),
-                    ar=tuple(float(a) for a in pacf_to_ar(rng.uniform(-pr["pacf_max"], pr["pacf_max"], rng.integers(1, pr["max_ar_order"] + 1)))),
-                    seasonal_period=period if seasonal else 0,
-                    seasonal_coef=float(rng.uniform(*pr["seasonal_coef"])) if seasonal else 0.0,
-                ))
-            innovation = vol.pick(rng, pr["innovations"])
-            model = MARModel(tuple(comps), mx.sample(rng, pr, k), vol.sample(rng, pr), innovation,
-                             float(rng.uniform(*pr["t_df"])) if innovation == "t" else 0.0)
-            if is_stationary(model) and self._survives_pilot(model):
-                return model
-        raise RuntimeError(f"no usable model in {self.max_tries} draws; check the prior")
-
-    def _survives_pilot(self, model: MARModel) -> bool:
-        if not isinstance(model.mixing, mx.Softmax):
-            return True
-        try:
-            self.simulate(model, self.prior["pilot_steps"], np.random.default_rng(0))
-            return True
-        except ValueError:
-            return False
+        k = int(rng.integers(1, pr["max_components"] + 1))
+        comps = []
+        for w in rng.dirichlet(np.full(k, pr["weights_concentration"])):
+            direction = rng.uniform(-1, 1, rng.integers(1, pr["max_core_order"] + 1))
+            ar = rng.uniform(*pr["core_persistence"]) * direction / np.abs(direction).sum()
+            comps.append(Component(float(w), float(rng.normal(0, pr["intercept_scale"])),
+                                   float(np.exp(rng.uniform(*np.log(pr["noise_scale"])))), tuple(float(a) for a in ar)))
+        shared = ()
+        if rng.random() < pr["shared_ar_prob"]:
+            pacf = rng.uniform(-pr["pacf_max"], pr["pacf_max"], rng.integers(1, pr["max_shared_order"] + 1))
+            shared = tuple(float(a) for a in pacf_to_ar(pacf))
+        period, phi_s = 0, 0.0
+        if rng.random() < pr["seasonal_prob"]:
+            period, phi_s = int(vol.pick(rng, pr["calendar_periods"])), float(rng.uniform(*pr["seasonal_coef"]))
+        innovation = vol.pick(rng, pr["innovations"])
+        return MARModel(tuple(comps), mx.sample(rng, pr, k), vol.sample(rng, pr), innovation,
+                        float(rng.uniform(*pr["t_df"])) if innovation == "t" else 0.0, shared, period, phi_s)
 
     def simulate(self, params: MARModel, length: int, rng: np.random.Generator) -> np.ndarray:
         check(params)
         w, c, sigma, coefs = stack(params.components)
-        p = coefs.shape[1]
-        burn = self.prior["burn_in"] + self.prior["burn_in_per_lag"] * p
+        shared = np.asarray(params.shared_ar, float)
+        core_burn = self.prior["burn_in"] + self.prior["burn_in_per_lag"] * (coefs.shape[1] + shared.size)
+        burn = core_burn + params.seasonal_period
         n = burn + length
         z_rng, u_rng, vol_rng, mix_rng = rng.spawn(4)  # separate streams: step t's draws don't depend on n
         z = innovations(z_rng, params, n)
         e = params.volatility.scales(z, vol_rng, abs_moment(params.innovation, params.t_df)) * z
-        u = u_rng.random(n)
-        gate = params.mixing if isinstance(params.mixing, mx.Softmax) else None
-        lags = max(p, np.shape(gate.coefs)[1] if gate else 0)
-        # Start every lag at the mixture mean: E y = sum w c / (1 - sum_k w_k sum_i phi_ki).
-        y = np.full(lags + n, w @ c / (1 - w @ coefs.sum(1)))
-        rev = coefs[:, ::-1]  # rev[k] @ y[t-p:t] = sum_i phi_{k,i} y_{t-i}
-        if gate is None:
-            regime = params.mixing.regimes(w, coefs, u, mix_rng)
-            for t in range(n):
-                k = regime[t]
-                y[lags + t] = rev[k] @ y[lags + t - p : lags + t] + c[k] + sigma[k] * e[t]
-            return y[lags + burn :]
-        mean, var = moments(w, c, sigma, coefs)
-        v, logw, q = np.asarray(gate.coefs)[:, ::-1], np.log(w), np.shape(gate.coefs)[1]  # v reversed: oldest lag first
-        sd = np.sqrt(var)
-        zs = (y - mean) / sd  # standardised values, the gate's input
-        for t in range(n):
-            g = logw + v @ zs[lags + t - q : lags + t]
-            g = np.exp(g - g.max()).tolist()
-            k, acc, target = 0, g[0], u[t] * sum(g)
-            while acc < target and k < len(g) - 1:  # categorical draw; K <= a handful, a loop beats cumsum
-                k += 1
-                acc += g[k]
-            y[lags + t] = rev[k] @ y[lags + t - p : lags + t] + c[k] + sigma[k] * e[t]
-            zs[lags + t] = (y[lags + t] - mean) / sd
-            if abs(zs[lags + t]) > self.prior["divergence_sd"]:
-                raise ValueError(f"{params} diverges under its softmax gate")
-        return y[lags + burn :]
+        u01 = u_rng.random(n)
+        mu_u = (w @ c) / (1 - (w @ coefs).sum())
+        mu_v = mu_u / (1 - shared.sum())
+        if isinstance(params.mixing, mx.Softmax):
+            gate, regime = np.asarray(params.mixing.coefs, float), np.zeros(0, np.int64)
+            y_mean, y_var = params.moments()
+        else:
+            gate, regime = np.zeros((len(w), 0)), params.mixing.regimes(w, u01, mix_rng)
+            y_mean, y_var = mu_v / (1 - params.seasonal_coef), 1.0
+        pad = max(coefs.shape[1], shared.size, gate.shape[1], 1)
+        y = _run(n, pad, regime, gate, np.log(w), u01, coefs, c, sigma, e, shared, params.seasonal_period,
+                 params.seasonal_coef, mu_u, mu_v, y_mean, np.sqrt(y_var), core_burn)
+        return y[burn:]

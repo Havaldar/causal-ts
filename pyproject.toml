@@ -3,7 +3,7 @@ name = "time-series-generation"
 version = "0.1.0"
 description = "Synthetic time series generators behind one interface"
 requires-python = ">=3.10"
-dependencies = ["numpy>=1.24", "scipy>=1.10"]
+dependencies = ["numpy>=1.24", "scipy>=1.10", "numba>=0.59"]
 
 [project.optional-dependencies]
 frame = ["pandas>=2.0"]

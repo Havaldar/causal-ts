@@ -32,17 +32,18 @@ length, rng)` and `param_types`; `tests/test_interface.py` checks every generato
 `generators.REGISTRY` against the contract.
 
 Params: KernelSynth's are the composed kernel (a tree of `Sum`, `Product`, `Scaled` and the
-base kernels); MAR's are a `MARModel`: a list of `Component` equations
-`y_t = intercept + sum_i ar_i y_{t-i} + noise_scale e_t` (optional seasonal factor), a mixing
-scheme (`Independent`, `Segments`, `Softmax`) and a volatility model (`Constant`, `ARCH`, `GARCH`,
-`GJR`, `TGARCH`, `StochVol`).
+base kernels); MAR's are a `MARModel`: a list of `Component` core equations
+`u_t = intercept + sum_i ar_i u_{t-i} + noise_scale e_t` (sum |ar| < 1), a shared filter
+`A(B)(1 - Phi B^s) y_t = u_t` (`shared_ar`, `seasonal_period`, `seasonal_coef`), a mixing scheme
+(`Independent`, `Segments`, `Softmax`) and a volatility model (`Constant`, `ARCH`, `GARCH`, `GJR`,
+`TGARCH`, `StochVol`).
 
 ## Generators
 
 | Name | What it is |
 |---|---|
 | `kernel_synth` | Stationary KernelSynth: a probabilistic grammar composes a Gaussian-process kernel from continuous priors, then one exact FFT draw. Length-agnostic: a prefix of a long sample is distributed like a short one. Priors fitted to fev. |
-| `mar` | Mixture autoregressive (Wong & Li 2000), after Nixtla SynForecast's `MARGenerator`. Regimes chosen independently each step, by contiguous segments with their own mix, or by a softmax of the recent standardised values; shocks with constant, ARCH, GARCH, GJR, TGARCH or stochastic volatility; normal / t / Laplace innovations; optional seasonal factor. Exact paths are prefix-consistent. Not yet fitted. |
+| `mar` | Mixture autoregressive (Wong & Li 2000), after Nixtla SynForecast's `MARGenerator`: a regime-switching AR core passed through one shared stationary filter (AR and seasonal). Regimes chosen independently each step, by contiguous segments with their own mix, or by a softmax of the recent standardised values; shocks with constant, ARCH, GARCH, GJR, TGARCH or stochastic volatility; normal / t / Laplace innovations. Stable by construction for any switching; exact paths are prefix-consistent; ~1 ms per 2048 points (numba). Not yet fitted. |
 
 ## Evaluation against fev (`evaluation/`)
 
