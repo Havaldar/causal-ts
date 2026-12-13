@@ -9,16 +9,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+from scipy.special import ndtr
+
 from .. import shocks
-
-# The fastest exponential trend allowed, per step: exp(0.004 t) stays finite (< 1e308) for
-# t up to ~177k steps.
-EXP_RATE_MAX = 0.004
-
 
 @dataclass(frozen=True)
 class Flat:
     """No trend."""
+
+    def check(self):
+        pass
 
     def __call__(self, t):
         return np.zeros_like(t)
@@ -28,54 +28,16 @@ class Flat:
 
 
 @dataclass(frozen=True)
-class Linear:
-    """slope * t."""
-
-    slope: float
-
-    def __call__(self, t):
-        return self.slope * t
-
-    def max_slope(self):
-        return abs(self.slope)
-
-
-@dataclass(frozen=True)
-class Exponential:
-    """amplitude * (exp(rate t) - 1): compounding growth (rate > 0) or decay towards -amplitude."""
-
-    amplitude: float
-    rate: float
-
-    def __call__(self, t):
-        return self.amplitude * np.expm1(self.rate * t)
-
-    def max_slope(self):
-        return np.inf if self.rate > 0 else abs(self.amplitude * self.rate)
-
-
-@dataclass(frozen=True)
-class Logistic:
-    """height / (1 + exp(-(t - center) / width)) - its value at t = 0: one S-shaped shift."""
-
-    height: float
-    center: float
-    width: float
-
-    def __call__(self, t):
-        return self.height * (_sigmoid((t - self.center) / self.width) - _sigmoid(-self.center / self.width))
-
-    def max_slope(self):
-        return abs(self.height) / (4 * self.width)
-
-
-@dataclass(frozen=True)
-class Piecewise:
-    """Continuous piecewise-linear: slopes[0] until times[0], slopes[i] from times[i-1] to
-    times[i], and the last slope from the last time on."""
+class Spline:
+    """Continuous piecewise-linear from 0 at t = 0, with a knot at 0 and at each of ``times``:
+    slopes[0] until times[0], slopes[i] from times[i-1] to times[i], and the last slope from the
+    last knot on. One slope and no times is a straight line."""
 
     times: tuple[float, ...]
     slopes: tuple[float, ...]
+
+    def check(self):
+        _check_knots(self)
 
     def __call__(self, t):
         out = self.slopes[0] * t
@@ -88,41 +50,74 @@ class Piecewise:
 
 
 @dataclass(frozen=True)
-class Damped:
-    """height * (1 - exp(-t / tau)): moves towards a new level and settles there."""
+class RBFSpline:
+    """The same spline smoothed by a Gaussian (RBF) kernel of sd ``width``, minus its value at 0.
 
-    height: float
-    tau: float
+    The slope eases from one knot's slope to the next over about +-2 width around each knot,
+    instead of jumping: slope(t) = sum_i slopes[i] (Phi((t - times[i-1]) / width) - Phi((t -
+    times[i]) / width)), with the knot at 0 counted as always passed. The weights are positive and
+    sum to 1, so the slope never exceeds the largest knot slope, and the integral has a closed form
+    (width * (z Phi(z) + phi(z)) per knot), so it is exact at any t and can't underflow.
+    """
+
+    times: tuple[float, ...]
+    slopes: tuple[float, ...]
+    width: float
+
+    def check(self):
+        _check_knots(self)
+        if not self.width > 0:
+            raise ValueError(f"{self}: width must be positive")
 
     def __call__(self, t):
-        return -self.height * np.expm1(-t / self.tau)
+        out = self.slopes[0] * t
+        for time, before, after in zip(self.times, self.slopes, self.slopes[1:]):
+            out = out + (after - before) * (_smooth_relu(t - time, self.width) - _smooth_relu(-time, self.width))
+        return out
 
     def max_slope(self):
-        return abs(self.height) / self.tau
+        return max(abs(s) for s in self.slopes)
 
 
-TRENDS = (Flat, Linear, Exponential, Logistic, Piecewise, Damped)
+TRENDS = (Flat, Spline, RBFSpline)
+
+
+def _check_knots(trend):
+    times = np.asarray(trend.times, dtype=float)
+    if len(trend.slopes) != len(times) + 1 or (times.size and (times[0] <= 0 or np.any(np.diff(times) <= 0))):
+        raise ValueError(f"{trend}: need one more slope than times, and times positive and increasing")
+
+
+def _smooth_relu(x, width):
+    """max(x, 0) convolved with a Gaussian of sd width: width * (z Phi(z) + phi(z)), z = x / width."""
+    z = np.asarray(x, dtype=float) / width
+    return width * (z * ndtr(z) + np.exp(-0.5 * z * z) / np.sqrt(2 * np.pi))
 
 
 @dataclass(frozen=True)
-class Harmonic:
-    """amplitude * (sin(a) + 0.4 sin(2a) + 0.2 sin(3a) if overtones), a = 2 pi t / period + phase,
-    times (1 + mod_depth sin(2 pi t / (mod_cycles period) + mod_phase)) when mod_depth > 0."""
+class Fourier:
+    """One periodic component: sum over k = 1..K of cos[k-1] cos(2 pi k t / period) + sin[k-1]
+    sin(2 pi k t / period). Zero mean over a cycle, and any periodic shape with K harmonics."""
 
     period: float
-    amplitude: float
-    phase: float
-    overtones: bool = False
-    mod_depth: float = 0.0   # 0: constant amplitude; < 1 keeps the envelope positive
-    mod_cycles: float = 0.0  # the envelope's period, in cycles of the harmonic
-    mod_phase: float = 0.0
+    cos: tuple[float, ...]
+    sin: tuple[float, ...]
+
+    def check(self):
+        if not (self.period > 0 and len(self.cos) == len(self.sin) >= 1):
+            raise ValueError(f"{self}: need period > 0 and as many sine as cosine coefficients, at least one")
 
     def __call__(self, t):
-        a = 2 * np.pi * t / self.period + self.phase
-        wave = np.sin(a) + (0.4 * np.sin(2 * a) + 0.2 * np.sin(3 * a) if self.overtones else 0)
-        if self.mod_depth:
-            wave = wave * (1 + self.mod_depth * np.sin(a / self.mod_cycles + self.mod_phase))
-        return self.amplitude * wave
+        a = 2 * np.pi * np.asarray(t, dtype=float) / self.period
+        out = np.zeros_like(a)
+        for k, (c, s) in enumerate(zip(self.cos, self.sin), start=1):
+            out += c * np.cos(k * a) + s * np.sin(k * a)
+        return out
+
+    @property
+    def amplitude(self):
+        """sqrt(2) * its sd over a cycle, i.e. the amplitude of a sine with the same spread."""
+        return float(np.sqrt(np.sum(np.square(self.cos)) + np.sum(np.square(self.sin))))
 
 
 @dataclass(frozen=True)
@@ -147,6 +142,3 @@ class Irregular:
             e = shocks.unit_ar1(e, self.ar)
         return self.sd * e
 
-
-def _sigmoid(x):
-    return 0.5 * (1 + np.tanh(x / 2))

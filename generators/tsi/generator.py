@@ -4,7 +4,9 @@ after Bahrpeyma et al. 2021).
     additive:        y_t = scale * (level + T(t) + S(t) + I_t)
     multiplicative:  y_t = scale * exp(log_amplitude * (T(t) + S(t) + I_t))
 
-S is a sum of harmonics, I is noise with optional volatility clustering and AR(1) memory.
+T is flat, a linear spline or its RBF-smoothed version, with knots at random gaps and an
+independent random slope per knot; S is a sum of random Fourier shapes, each with its own
+period; I is noise with optional volatility clustering and AR(1) memory.
 Multiplicative composition is additive in logs: the series stays positive and its
 seasonal swing and noise grow with the level, without the trend having to stay positive
 (which no length-free trend can promise).
@@ -12,8 +14,8 @@ seasonal swing and noise grow with the level, without the trend having to stay p
 Unlike Nixtla's, nothing depends on the series' length (theirs stretches each trend to move a
 set amount over the whole series and sets the noise as a fraction of the realised signal's
 spread): every part is a function of the step t, so a short series is exactly the start of a
-longer one. Trends are drawn on a time scale H (the window over which they make their
-move), which plays the role Nixtla's length did.
+longer one. Trend knots are drawn as gaps in steps from t = 0 (never scaled to a length), so a
+short series just sees fewer of them, and after the last knot its slope carries on.
 """
 
 from __future__ import annotations
@@ -24,7 +26,7 @@ import numpy as np
 
 from .. import shocks
 from ..base import Generator
-from .components import EXP_RATE_MAX, TRENDS, Damped, Exponential, Flat, Harmonic, Irregular, Linear, Logistic, Piecewise
+from .components import TRENDS, Flat, Fourier, Irregular, RBFSpline, Spline
 
 # The fastest a multiplicative series' log level may trend, per step: under 500 after 100k
 # steps, so exp stays finite (it overflows at 709).
@@ -33,22 +35,23 @@ LOG_TREND_MAX = 0.005
 PRIOR = {
     # All by hand (not yet fitted), following Nixtla's defaults where they don't depend on the
     # series' length.
-    # Trend: each shape equally likely. It moves by U(-8, 8) (in the units of the harmonics'
-    # amplitudes) over a time scale H ~ LogU(100, 2000) steps; logistic shifts have width
-    # H / U(5, 15) (Nixtla's steepness 5-15 over the series) and are centred at U(0.25, 0.75) H; piecewise trends turn 1-3 times within H, at U(0.1, 0.9) H; damped
-    # ones settle with tau ~ U(0.15, 0.5) H; exponential ones curve by U(1, 4) over H, capped
-    # at EXP_RATE_MAX per step.
-    "trends": {"flat": 1, "linear": 1, "exponential": 1, "logistic": 1, "piecewise": 1, "damped": 1},
-    "movement": (-8.0, 8.0), "time_scale": (100.0, 2000.0), "exp_curvature": (1.0, 4.0),
-    "breakpoints": (1, 3),
-    # Seasonality: 0-3 harmonics, periods from Nixtla's pool (calendar periods and some that
-    # aren't whole numbers, so several harmonics needn't share a cycle), amplitudes LogU(0.2,
-    # 3). 40% get 2f/3f overtones (a non-sinusoidal shape), 40% a slow amplitude envelope of
-    # depth U(0.3, 0.8) over 5-50 cycles.
-    "harmonics": (0, 3),
+    # Trend: 20% flat, 40% linear spline, 40% its RBF-smoothed version. The number of knots is
+    # floor(LogU(1, 21)), 1-20 (about 23% get one knot, a straight line); the first is at t = 0
+    # and the gaps between them are Exponential in steps with mean G ~ LogU(100, 2000). Each
+    # knot's slope is independent N(0, (move / G)^2), move ~ LogU(1, 8) (in the units of the
+    # seasonal amplitudes), so a segment of typical length moves by about `move`. The RBF
+    # version eases between slopes over a Gaussian of sd U(0.2, 0.6) G.
+    "trends": {"flat": 0.2, "spline": 0.4, "rbf": 0.4},
+    "knots": (1, 20), "gap_mean": (100.0, 2000.0), "movement": (1.0, 8.0), "rbf_width": (0.2, 0.6),
+    # Seasonality: 0-3 random Fourier shapes. 70% take a period from Nixtla's pool (calendar
+    # periods and some that aren't whole numbers) with ~2% log-normal jitter, 30% one from
+    # LogU(4, 400). Each has K = min(10, floor(period / 2)) harmonics with coefficients
+    # N(0, k^-decay), decay ~ U(1, 3) (smooth to spiky), rescaled to an amplitude LogU(0.2, 3):
+    # the same spread as a sine of that amplitude.
+    "seasonals": (0, 3),
     "periods": (5.5, 7.0, 11.3, 12.0, 19.7, 24.0, 29.53, 48.0, 96.0, 168.0, 336.0, 365.25),
-    "amplitude": (0.2, 3.0), "overtones_prob": 0.4, "modulation_prob": 0.4,
-    "mod_depth": (0.3, 0.8), "mod_cycles": (5.0, 50.0),
+    "calendar_prob": 0.7, "period_jitter": 0.02, "free_period": (4.0, 400.0),
+    "max_harmonics": 10, "harmonic_decay": (1.0, 3.0), "amplitude": (0.2, 3.0),
     # Irregular: sd LogU(0.1, 3), from signal-dominated to noise-dominated; innovations normal,
     # t (df 3-12) or Laplace; 40% with clustered volatility (the shared shock models, usual
     # empirical ranges); 30% with AR(1) memory, coefficient U(0.3, 0.95).
@@ -66,10 +69,10 @@ PRIOR = {
 
 @dataclass(frozen=True)
 class TSIModel:
-    """One series' trend, harmonics, noise and how they combine (see the module docstring)."""
+    """One series' trend, seasonal shapes, noise and how they combine (see the module docstring)."""
 
-    trend: Flat | Linear | Exponential | Logistic | Piecewise | Damped = field(default_factory=Flat)
-    harmonics: tuple[Harmonic, ...] = ()
+    trend: Flat | Spline | RBFSpline = field(default_factory=Flat)
+    seasonals: tuple[Fourier, ...] = ()
     irregular: Irregular = field(default_factory=lambda: Irregular(1.0))
     level: float = 0.0
     scale: float = 1.0
@@ -82,24 +85,19 @@ class TSIModel:
     def check(self) -> None:
         """Raise ValueError unless the model is well defined and stays finite to 100k steps."""
         self.irregular.check()
-        trend = self.trend
-        if isinstance(trend, Exponential) and abs(trend.rate) > EXP_RATE_MAX:
-            raise ValueError(f"{trend}: |rate| must be <= {EXP_RATE_MAX}")
-        if isinstance(trend, Piecewise) and (len(trend.slopes) != len(trend.times) + 1 or list(trend.times) != sorted(trend.times)):
-            raise ValueError(f"{trend}: need one more slope than times, and times in order")
-        if isinstance(trend, (Logistic, Damped)) and not (getattr(trend, "width", 1) > 0 and getattr(trend, "tau", 1) > 0):
-            raise ValueError(f"{trend}: width and tau must be positive")
-        for h in self.harmonics:
-            if not (h.period > 0 and h.amplitude >= 0 and 0 <= h.mod_depth < 1 and (h.mod_depth == 0 or h.mod_cycles > 0)):
-                raise ValueError(f"{h}: need period > 0, amplitude >= 0, 0 <= mod_depth < 1, mod_cycles > 0")
+        self.trend.check()
+        for s in self.seasonals:
+            s.check()
         if not (self.scale > 0 and self.log_amplitude >= 0):
             raise ValueError("need scale > 0 and log_amplitude >= 0")
-        if self.multiplicative and self.log_amplitude * trend.max_slope() > LOG_TREND_MAX:
+        if self.multiplicative and self.log_amplitude * self.trend.max_slope() > LOG_TREND_MAX:
             raise ValueError(f"multiplicative: log_amplitude * the trend's steepest slope must be <= {LOG_TREND_MAX}")
 
     def __repr__(self):
-        trend = type(self.trend).__name__.lower()
-        season = ", ".join(f"{h.period:g}" for h in self.harmonics) or "none"
+        trend = {Flat: "flat", Spline: "spline", RBFSpline: "rbf"}[type(self.trend)]
+        if not isinstance(self.trend, Flat):
+            trend += f" {len(self.trend.slopes)}k"
+        season = ", ".join(f"{s.period:.4g}" for s in self.seasonals) or "none"
         irr = self.irregular
         noise = irr.innovation + ("" if isinstance(irr.volatility, shocks.Constant) else f" {type(irr.volatility).__name__}")
         noise += f" AR{irr.ar:.2f}" if irr.ar else ""
@@ -110,7 +108,7 @@ class TSI(Generator):
     """A random trend + seasonality + irregular composition per series. Params are a ``TSIModel``."""
 
     name = "tsi"
-    param_types = {c.__name__: c for c in (TSIModel, Harmonic, Irregular, *TRENDS, *shocks.TYPES)}
+    param_types = {c.__name__: c for c in (TSIModel, Fourier, Irregular, *TRENDS, *shocks.TYPES)}
 
     def __init__(self, prior: dict | None = None):
         self.prior = {**PRIOR, **(prior or {})}
@@ -118,54 +116,49 @@ class TSI(Generator):
     def sample_params(self, rng: np.random.Generator) -> TSIModel:
         pr = self.prior
         trend = self._trend(rng)
-        harmonics = tuple(self._harmonic(rng) for _ in range(int(rng.integers(pr["harmonics"][0], pr["harmonics"][1] + 1))))
+        seasonals = tuple(self._seasonal(rng) for _ in range(int(rng.integers(pr["seasonals"][0], pr["seasonals"][1] + 1))))
         innovation = shocks.pick(rng, pr["innovations"])
         irregular = Irregular(
             _log_uniform(rng, pr["noise_sd"]), innovation, float(rng.uniform(*pr["t_df"])) if innovation == "t" else 0.0,
             shocks.sample(rng, pr), float(rng.uniform(*pr["ar"])) if rng.random() < pr["ar_prob"] else 0.0)
         level, scale = float(rng.uniform(*pr["level"])), _log_uniform(rng, pr["scale"])
-        if rng.random() < pr["multiplicative_prob"] and not (isinstance(trend, Exponential) and trend.rate > 0):
+        if rng.random() < pr["multiplicative_prob"]:
             c = min(_log_uniform(rng, pr["log_amplitude"]), 0.999 * LOG_TREND_MAX / max(trend.max_slope(), 1e-12))
-            return TSIModel(trend, harmonics, irregular, 0.0, scale, c)
-        return TSIModel(trend, harmonics, irregular, level, scale)
+            return TSIModel(trend, seasonals, irregular, 0.0, scale, c)
+        return TSIModel(trend, seasonals, irregular, level, scale)
 
     def _trend(self, rng):
         pr = self.prior
         kind = shocks.pick(rng, pr["trends"])
-        move, h = float(rng.uniform(*pr["movement"])), _log_uniform(rng, pr["time_scale"])
-        if kind == "linear":
-            return Linear(move / h)
-        if kind == "exponential":
-            rate = float(np.clip(rng.uniform(*pr["exp_curvature"]) / h, 0, EXP_RATE_MAX)) * rng.choice([-1.0, 1.0])
-            return Exponential(move / np.expm1(rate * h), rate)
-        if kind == "logistic":
-            return Logistic(move, float(rng.uniform(0.25, 0.75) * h), float(h / rng.uniform(5, 15)))
-        if kind == "piecewise":
-            n = int(rng.integers(pr["breakpoints"][0], pr["breakpoints"][1] + 1))
-            knots = rng.uniform(-abs(move), abs(move), n + 2)  # the trend's value at 0, each turn and H
-            times = np.r_[0.0, np.sort(rng.uniform(0.1, 0.9, n)) * h, h]
-            slopes = np.diff(knots) / np.diff(times)
-            return Piecewise(tuple(float(x) for x in times[1:-1]), tuple(float(s) for s in slopes))
-        if kind == "damped":
-            return Damped(move, float(rng.uniform(0.15, 0.5) * h))
-        return Flat()
+        if kind == "flat":
+            return Flat()
+        lo, hi = pr["knots"]
+        n = min(int(np.exp(rng.uniform(np.log(lo), np.log(hi + 1)))), hi)  # floor(LogU(lo, hi + 1))
+        gap_mean, move = _log_uniform(rng, pr["gap_mean"]), _log_uniform(rng, pr["movement"])
+        times = tuple(float(x) for x in np.cumsum(rng.exponential(gap_mean, n - 1)))
+        slopes = tuple(float(x) for x in rng.normal(0.0, move / gap_mean, n))
+        if kind == "rbf":
+            return RBFSpline(times, slopes, float(rng.uniform(*pr["rbf_width"]) * gap_mean))
+        return Spline(times, slopes)
 
-    def _harmonic(self, rng):
+    def _seasonal(self, rng):
         pr = self.prior
-        period = float(pr["periods"][int(rng.integers(len(pr["periods"])))])
-        amp, phase = _log_uniform(rng, pr["amplitude"]), float(rng.uniform(0, 2 * np.pi))
-        overtones = bool(rng.random() < pr["overtones_prob"])
-        if rng.random() < pr["modulation_prob"]:
-            return Harmonic(period, amp, phase, overtones, float(rng.uniform(*pr["mod_depth"])),
-                            float(rng.uniform(*pr["mod_cycles"])), float(rng.uniform(0, 2 * np.pi)))
-        return Harmonic(period, amp, phase, overtones)
+        if rng.random() < pr["calendar_prob"]:
+            period = float(pr["periods"][int(rng.integers(len(pr["periods"])))] * np.exp(rng.normal(0.0, pr["period_jitter"])))
+        else:
+            period = _log_uniform(rng, pr["free_period"])
+        k = np.arange(1, max(1, min(pr["max_harmonics"], int(period // 2))) + 1)
+        sd = k ** -rng.uniform(*pr["harmonic_decay"])
+        cos, sin = rng.normal(0.0, sd), rng.normal(0.0, sd)
+        norm = _log_uniform(rng, pr["amplitude"]) / np.sqrt(np.sum(cos ** 2) + np.sum(sin ** 2))
+        return Fourier(period, tuple(float(x) for x in cos * norm), tuple(float(x) for x in sin * norm))
 
     def simulate(self, params: TSIModel, length: int, rng: np.random.Generator) -> np.ndarray:
         params.check()
         t = np.arange(length, dtype=float)
         x = params.trend(t) + params.irregular(length, rng)
-        for h in params.harmonics:
-            x += h(t)
+        for s in params.seasonals:
+            x += s(t)
         if params.multiplicative:
             return params.scale * np.exp(params.log_amplitude * x)
         return params.scale * (params.level + x)

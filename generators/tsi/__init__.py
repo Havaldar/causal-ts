@@ -1,5 +1,4 @@
-from .components import Damped, Exponential, Flat, Harmonic, Irregular, Linear, Logistic, Piecewise
+from .components import Flat, Fourier, Irregular, RBFSpline, Spline
 from .generator import PRIOR, TSI, TSIModel
 
-__all__ = ["TSI", "TSIModel", "PRIOR", "Flat", "Linear", "Exponential", "Logistic", "Piecewise", "Damped",
-           "Harmonic", "Irregular"]
+__all__ = ["TSI", "TSIModel", "PRIOR", "Flat", "Spline", "RBFSpline", "Fourier", "Irregular"]
