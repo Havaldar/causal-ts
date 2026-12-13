@@ -36,21 +36,24 @@ PRIOR = {
     # All by hand (not yet fitted), following Nixtla's defaults where they don't depend on the
     # series' length.
     # Trend: 20% flat, 40% linear spline, 40% its RBF-smoothed version. The number of knots is
-    # floor(LogU(1, 21)), 1-20 (about 23% get one knot, a straight line); the first is at t = 0
-    # and the gaps between them are Exponential in steps with mean G ~ LogU(100, 2000). Each
-    # knot's slope is independent N(0, (move / G)^2), move ~ LogU(1, 8) (in the units of the
-    # seasonal amplitudes), so a segment of typical length moves by about `move`. The RBF
-    # version eases between slopes over a Gaussian of sd U(0.2, 0.6) G.
+    # floor(LogU(1, 101)), 1-100 (about 15% get one knot, a straight line); the first is at
+    # t = 0 and the rest come from a counting (Poisson) process in steps: Exponential gaps with
+    # mean G = 1024 / LogU(1, 1024), so G runs from 1 to 1024 steps. Each knot's slope is
+    # independent N(0, (move / G)^2), move ~ LogU(1, 8) (in the units of the seasonal
+    # amplitudes), so a gap of typical length moves by about `move`. The RBF version eases
+    # between slopes over a Gaussian of sd U(0.2, 0.6) G.
     "trends": {"flat": 0.2, "spline": 0.4, "rbf": 0.4},
-    "knots": (1, 20), "gap_mean": (100.0, 2000.0), "movement": (1.0, 8.0), "rbf_width": (0.2, 0.6),
-    # Seasonality: 0-3 random Fourier shapes. 70% take a period from Nixtla's pool (calendar
-    # periods and some that aren't whole numbers) with ~2% log-normal jitter, 30% one from
-    # LogU(4, 400). Each has K = min(10, floor(period / 2)) harmonics with coefficients
-    # N(0, k^-decay), decay ~ U(1, 3) (smooth to spiky), rescaled to an amplitude LogU(0.2, 3):
-    # the same spread as a sine of that amplitude.
+    "knots": (1, 100), "gap_horizon": 1024.0, "gap_rate": (1.0, 1024.0), "movement": (1.0, 8.0),
+    "rbf_width": (0.2, 0.6),
+    # Seasonality: 0-3 random Fourier shapes. Each period is one of Nixtla's pool (calendar
+    # periods and some that aren't whole numbers) as a centre, times a log-normal jitter of sd
+    # 0.1 (about +-10%), so periods are near-calendar but never exact. Each has
+    # K = min(10, floor(period / 2)) harmonics with coefficients N(0, k^-decay), decay ~ U(1, 3)
+    # (smooth to spiky), rescaled to an amplitude LogU(0.2, 3): the same spread as a sine of
+    # that amplitude.
     "seasonals": (0, 3),
     "periods": (5.5, 7.0, 11.3, 12.0, 19.7, 24.0, 29.53, 48.0, 96.0, 168.0, 336.0, 365.25),
-    "calendar_prob": 0.7, "period_jitter": 0.02, "free_period": (4.0, 400.0),
+    "period_jitter": 0.1,
     "max_harmonics": 10, "harmonic_decay": (1.0, 3.0), "amplitude": (0.2, 3.0),
     # Irregular: sd LogU(0.1, 3), from signal-dominated to noise-dominated; innovations normal,
     # t (df 3-12) or Laplace; 40% with clustered volatility (the shared shock models, usual
@@ -134,7 +137,8 @@ class TSI(Generator):
             return Flat()
         lo, hi = pr["knots"]
         n = min(int(np.exp(rng.uniform(np.log(lo), np.log(hi + 1)))), hi)  # floor(LogU(lo, hi + 1))
-        gap_mean, move = _log_uniform(rng, pr["gap_mean"]), _log_uniform(rng, pr["movement"])
+        gap_mean = pr["gap_horizon"] / _log_uniform(rng, pr["gap_rate"])  # mean steps between knots
+        move = _log_uniform(rng, pr["movement"])
         times = tuple(float(x) for x in np.cumsum(rng.exponential(gap_mean, n - 1)))
         slopes = tuple(float(x) for x in rng.normal(0.0, move / gap_mean, n))
         if kind == "rbf":
@@ -143,10 +147,8 @@ class TSI(Generator):
 
     def _seasonal(self, rng):
         pr = self.prior
-        if rng.random() < pr["calendar_prob"]:
-            period = float(pr["periods"][int(rng.integers(len(pr["periods"])))] * np.exp(rng.normal(0.0, pr["period_jitter"])))
-        else:
-            period = _log_uniform(rng, pr["free_period"])
+        centre = pr["periods"][int(rng.integers(len(pr["periods"])))]
+        period = float(centre * np.exp(rng.normal(0.0, pr["period_jitter"])))
         k = np.arange(1, max(1, min(pr["max_harmonics"], int(period // 2))) + 1)
         sd = k ** -rng.uniform(*pr["harmonic_decay"])
         cos, sin = rng.normal(0.0, sd), rng.normal(0.0, sd)

@@ -50,13 +50,16 @@ def test_fourier_is_periodic_with_zero_mean_and_its_amplitude():
     assert np.allclose(Fourier(12.0, (0.0,), (2.0,))(T), 2.0 * np.sin(2 * np.pi * T / 12))
 
 
-def test_sampled_seasonals_have_their_amplitude_and_harmonics():
+def test_sampled_seasonals_have_their_amplitude_harmonics_and_period():
     gen = TSI()
+    centres = np.array(gen.prior["periods"])
     for i in range(200):
         model = gen.sample_params(streams((5, i))[0])
         for s in model.seasonals:
             assert len(s.cos) == max(1, min(10, int(s.period // 2)))
             assert 0.2 - 1e-9 <= s.amplitude <= 3.0 + 1e-9
+            assert np.abs(np.log(s.period / centres)).min() < 0.5  # near some calendar period
+            assert not np.isclose(s.period, centres).any()  # but never exactly on it
 
 
 def test_knot_count_is_log_uniform_and_gaps_are_in_steps():
@@ -68,8 +71,8 @@ def test_knot_count_is_log_uniform_and_gaps_are_in_steps():
             counts.append(len(trend.slopes))
             assert len(trend.times) == len(trend.slopes) - 1
     counts = np.array(counts)
-    assert counts.min() == 1 and counts.max() <= 20
-    assert np.mean(counts == 1) == pytest.approx(np.log(2) / np.log(21), abs=0.03)  # ~23% straight lines
+    assert counts.min() == 1 and 50 < counts.max() <= 100
+    assert np.mean(counts == 1) == pytest.approx(np.log(2) / np.log(101), abs=0.03)  # ~15% straight lines
 
 
 @pytest.mark.parametrize("irregular", [Irregular(2.0), Irregular(2.0, "t", 5.0, ar=0.9),
