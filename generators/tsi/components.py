@@ -180,17 +180,21 @@ class Fourier:
 
 @dataclass(frozen=True)
 class Irregular:
-    """sd * x_t with x a unit-variance AR(1) (coefficient ar) of the shocks e_t = s_t z_t."""
+    """sd * (x_t + J_t): x a unit-variance AR(1) (coefficient ar) of the shocks e_t = s_t z_t,
+    and J jumps (Poisson or Hawkes, in units of sd). The jumps are added after the AR(1), so
+    each is a one-step outlier rather than a bump that dies away."""
 
     sd: float
     innovation: str = "normal"  # normal, t or laplace, each with unit variance
     t_df: float = 0.0
     volatility: shocks.Constant | shocks.ARCH | shocks.GARCH | shocks.GJR | shocks.TGARCH | shocks.StochVol = shocks.Constant()
     ar: float = 0.0
+    jumps: shocks.NoJumps | shocks.PoissonJumps | shocks.HawkesJumps = shocks.NoJumps()
 
     def check(self):
         shocks.check_innovation(self.innovation, self.t_df)
         self.volatility.check(shocks.abs_moment(self.innovation, self.t_df))
+        self.jumps.check()
         if not (self.sd >= 0 and -1 < self.ar < 1):
             raise ValueError(f"{self}: need sd >= 0 and |ar| < 1")
 
@@ -198,5 +202,7 @@ class Irregular:
         e = shocks.shocks(rng, self.innovation, self.t_df, self.volatility, n)
         if self.ar:
             e = shocks.unit_ar1(e, self.ar)
+        if not isinstance(self.jumps, shocks.NoJumps):
+            e = e + self.jumps(n, rng.spawn(1)[0])  # a stream of its own, after the shocks' two
         return self.sd * e
 

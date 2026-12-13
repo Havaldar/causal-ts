@@ -7,6 +7,10 @@ the shock's standard deviation whatever the volatility model, editing a paramete
 changes the series' overall scale, and the model's moments stay exact.
 
 Each model is started at its stationary level; the generator's burn-in settles the rest.
+Jumps (NoJumps, PoissonJumps, HawkesJumps) are a separate, additive term J_t: N_t jumps at
+step t, counted by a Poisson or a self-exciting Hawkes process, each with a heavy-tailed size.
+A generator adds J_t where its shocks enter, so the shocks' own model is unchanged.
+
 The recursions are compiled with numba.
 """
 
@@ -217,8 +221,8 @@ def shocks(rng, innovation: str, t_df: float, volatility, n: int) -> np.ndarray:
 
 
 # Default ranges for sampling a volatility model (sample above): the usual empirical ones
-# for financial returns (persistence alpha + beta ~ 0.8-0.99, alpha small). Generators that
-# fit these (MAR) override them in their own prior.
+# for financial returns (persistence alpha + beta ~ 0.8-0.99, alpha small), and for jumps
+# (sample_jumps below). Generators that fit these (Classical) override them in their own prior.
 DEFAULTS = {
     "volatility": {"constant": 1.0},
     "arch_order": 3, "arch_persistence": (0.1, 0.7),
@@ -226,6 +230,18 @@ DEFAULTS = {
     "gjr_alpha": (0.01, 0.1), "gjr_gamma": (0.02, 0.2),
     "tgarch_alpha": (0.02, 0.2), "tgarch_beta": (0.6, 0.95),
     "sv_phi": (0.8, 0.99), "sv_sigma": (0.1, 0.5),
+    # Jumps, all by hand. Most series have none; the rest Poisson or Hawkes equally.
+    # Poisson: rate LogU(0.001, 0.02) per step, one jump every 50 to 1000 steps.
+    # Hawkes: baseline LogU(0.0005, 0.005) per step, branching ratio U(0.3, 0.9) (each jump
+    # triggers 0.4 to 9 more on average, mean rate baseline / (1 - n)), excitement half-life
+    # LogU(2, 50) steps.
+    # Sizes: LogU(3, 10) shock sds (root mean square), Laplace or t (df U(3, 6)) magnitudes,
+    # upward with probability U(0.25, 0.75): from mostly crashes to mostly spikes up.
+    "jumps": {"none": 0.6, "poisson": 0.2, "hawkes": 0.2},
+    "jump_rate": (0.001, 0.02),
+    "hawkes_baseline": (0.0005, 0.005), "hawkes_branching": (0.3, 0.9), "hawkes_half_life": (2.0, 50.0),
+    "jump_scale": (3.0, 10.0), "jump_up": (0.25, 0.75),
+    "jump_sizes": {"laplace": 0.5, "t": 0.5}, "jump_t_df": (3.0, 6.0),
 }
 
 def unit_ar1(e: np.ndarray, phi: float) -> np.ndarray:
@@ -233,3 +249,181 @@ def unit_ar1(e: np.ndarray, phi: float) -> np.ndarray:
     for unit-variance e, and causal, so a prefix of e gives a prefix of x."""
     c = np.sqrt(1 - phi * phi)
     return lfilter([c], [1, -phi], e, zi=[(1 - c) * e[0]])[0]
+
+
+# Jumps: J_t = X_1 + ... + X_{N_t}, N_t jumps at step t, each of size X = scale * sign * |z|
+# with z a unit-variance innovation (so E X^2 = scale^2) and sign + with probability up.
+# Counts come one uniform per step from their own stream, sizes in order of the jumps from
+# another, so step t's jumps don't depend on the series' length.
+
+
+@njit(cache=True)
+def _poisson(lam, u):
+    """Inverse CDF of Poisson(lam) at u."""
+    p = np.exp(-lam)
+    k, cdf = 0, p
+    while u > cdf and (k < lam or p > 1e-17):
+        k += 1
+        p *= lam / k
+        cdf += p
+    return k
+
+
+@njit(cache=True)
+def _poisson_counts(u, rate):
+    out = np.empty(u.size, np.int64)
+    for t in range(u.size):
+        out[t] = _poisson(rate, u[t])
+    return out
+
+
+@njit(cache=True)
+def _hawkes_counts(u, baseline, branching, decay):
+    """N_t ~ Poisson(lam_t), lam_{t+1} = baseline + exp(-decay) (lam_t - baseline) + a N_t,
+    a = branching (1 - exp(-decay)): each jump adds a to the intensity, decaying at rate decay,
+    so it triggers branching more jumps on average. Starts at the stationary mean intensity."""
+    delta = np.exp(-decay)
+    a, lam = branching * (1 - delta), baseline / (1 - branching)
+    out = np.empty(u.size, np.int64)
+    for t in range(u.size):
+        out[t] = _poisson(lam, u[t])
+        lam = baseline + delta * (lam - baseline) + a * out[t]
+    return out
+
+
+@dataclass(frozen=True)
+class _Sizes:
+    """How big jumps are: scale * sign * |z|, z unit-variance (law normal, t or laplace)."""
+
+    scale: float
+    up: float
+    law: str
+    t_df: float
+
+    def check(self):
+        check_innovation(self.law, self.t_df)
+        if not (self.scale >= 0 and 0 <= self.up <= 1):
+            raise ValueError(f"{self}: need scale >= 0 and 0 <= up <= 1")
+
+    def mean(self):
+        return (2 * self.up - 1) * self.scale * abs_moment(self.law, self.t_df)
+
+    def add(self, counts, rng):
+        mag_rng, sign_rng = rng.spawn(2)
+        k = int(counts.sum())
+        x = self.scale * np.abs(innovations(mag_rng, self.law, self.t_df, k)) * np.where(sign_rng.random(k) < self.up, 1.0, -1.0)
+        out = np.zeros(counts.size)
+        np.add.at(out, np.repeat(np.arange(counts.size), counts), x)
+        return out
+
+
+@dataclass(frozen=True)
+class NoJumps:
+    """No jumps: J_t = 0."""
+
+    def check(self):
+        pass
+
+    def moments(self):
+        return 0.0, 0.0
+
+    def __call__(self, n, rng):
+        return np.zeros(n)
+
+
+@dataclass(frozen=True)
+class PoissonJumps:
+    """Compound Poisson jumps: N_t ~ Poisson(rate) per step, independent over time. Each jump
+    is scale * sign * |z|: z unit-variance (size_law normal, t or laplace), sign + with
+    probability up, so its root mean square size is scale (in units of the shocks' sd)."""
+
+    rate: float
+    scale: float
+    up: float = 0.5
+    size_law: str = "laplace"
+    t_df: float = 0.0
+
+    def _sizes(self):
+        return _Sizes(self.scale, self.up, self.size_law, self.t_df)
+
+    def check(self):
+        self._sizes().check()
+        if not 0 <= self.rate <= 1:
+            raise ValueError(f"{self}: need 0 <= rate <= 1 jumps per step")
+
+    def moments(self):
+        """Exact (mean, variance) of J_t; J is white noise."""
+        return self.rate * self._sizes().mean(), self.rate * self.scale**2
+
+    def __call__(self, n, rng):
+        count_rng, size_rng = rng.spawn(2)
+        return self._sizes().add(_poisson_counts(count_rng.random(n), self.rate), size_rng)
+
+
+@dataclass(frozen=True)
+class HawkesJumps:
+    """Self-exciting (Hawkes 1971) jumps in discrete time: N_t ~ Poisson(lam_t) with
+    lam_{t+1} = baseline + exp(-decay) (lam_t - baseline) + branching (1 - exp(-decay)) N_t.
+    Each jump raises the intensity, which relaxes back with half-life log 2 / decay steps; each
+    triggers ``branching`` further jumps on average (< 1: stationary, mean rate
+    baseline / (1 - branching)). So jumps come in clusters. Sizes as in PoissonJumps."""
+
+    baseline: float
+    branching: float
+    decay: float
+    scale: float
+    up: float = 0.5
+    size_law: str = "laplace"
+    t_df: float = 0.0
+
+    def _sizes(self):
+        return _Sizes(self.scale, self.up, self.size_law, self.t_df)
+
+    def mean_rate(self):
+        return self.baseline / (1 - self.branching)
+
+    def check(self):
+        self._sizes().check()
+        if not (self.baseline >= 0 and 0 <= self.branching < 1 and self.decay > 0):
+            raise ValueError(f"{self}: need baseline >= 0, 0 <= branching < 1 and decay > 0")
+        if self.mean_rate() > 1:
+            raise ValueError(f"{self}: need a mean rate baseline / (1 - branching) <= 1 jump per step")
+
+    def count_variance(self):
+        """Var N_t, as for a Poisson INGARCH(1, 1) (Ferland, Latour & Oraichi 2006)."""
+        delta = np.exp(-self.decay)
+        a = self.branching * (1 - delta)
+        r = (a + delta) ** 2
+        return self.mean_rate() * (1 - r + a * a) / (1 - r)
+
+    def moments(self):
+        """(mean, variance) of J_t. Exact; but with up != 1/2 the J_t are also correlated over
+        time (through the counts), which this doesn't describe."""
+        m = self._sizes().mean()
+        return self.mean_rate() * m, self.mean_rate() * (self.scale**2 - m * m) + m * m * self.count_variance()
+
+    def __call__(self, n, rng):
+        count_rng, size_rng = rng.spawn(2)
+        counts = _hawkes_counts(count_rng.random(n), self.baseline, self.branching, self.decay)
+        return self._sizes().add(counts, size_rng)
+
+
+JUMP_TYPES = (NoJumps, PoissonJumps, HawkesJumps)
+
+
+def sample_jumps(rng, pr):
+    """A random jump model from the prior; all draws pass their check."""
+    kind = pick(rng, pr["jumps"])
+    if kind == "none":
+        return NoJumps()
+    law = pick(rng, pr["jump_sizes"])
+    t_df = float(rng.uniform(*pr["jump_t_df"])) if law == "t" else 0.0
+    scale, up = _log_uniform(rng, pr["jump_scale"]), float(rng.uniform(*pr["jump_up"]))
+    if kind == "poisson":
+        return PoissonJumps(_log_uniform(rng, pr["jump_rate"]), scale, up, law, t_df)
+    baseline, branching = _log_uniform(rng, pr["hawkes_baseline"]), float(rng.uniform(*pr["hawkes_branching"]))
+    return HawkesJumps(baseline, branching, float(np.log(2) / _log_uniform(rng, pr["hawkes_half_life"])), scale, up, law, t_df)
+
+
+def _log_uniform(rng, bounds) -> float:
+    return float(np.exp(rng.uniform(*np.log(bounds))))

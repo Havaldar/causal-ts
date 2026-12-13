@@ -6,7 +6,8 @@ after Bahrpeyma et al. 2021).
 
 T is flat, a linear spline or its RBF-smoothed version, with knots at random gaps and an
 independent random slope per knot; S is a sum of random Fourier shapes, each with its own
-period; I is noise with optional volatility clustering and AR(1) memory.
+period; I is noise with optional volatility clustering, AR(1) memory and jumps (one-step
+outliers from a Poisson or a self-exciting Hawkes process).
 Multiplicative composition is additive in logs: the series stays positive and its
 seasonal swing and noise grow with the level, without the trend having to stay positive
 (which no length-free trend can promise).
@@ -20,6 +21,7 @@ keep coming for as long as the series runs, so a short series just sees fewer of
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -64,6 +66,8 @@ PRIOR = {
     **shocks.DEFAULTS,
     "volatility": {"constant": 0.6, "arch": 0.08, "garch": 0.08, "gjr": 0.08, "tgarch": 0.08, "sv": 0.08},
     "ar_prob": 0.3, "ar": (0.3, 0.95),
+    # Jumps: the shared defaults (shocks.DEFAULTS): 60% none, 20% Poisson, 20% Hawkes, sizes
+    # 3-10 noise sds.
     # Composition: 30% multiplicative (Nixtla's share), with log amplitude LogU(0.01, 0.1) per
     # unit, shrunk if needed so the log level trends by at most LOG_TREND_MAX a step.
     # Level U(-10, 10) for additive series; overall scale LogU(0.1, 100).
@@ -106,6 +110,7 @@ class TSIModel:
         irr = self.irregular
         noise = irr.innovation + ("" if isinstance(irr.volatility, shocks.Constant) else f" {type(irr.volatility).__name__}")
         noise += f" AR{irr.ar:.2f}" if irr.ar else ""
+        noise += "" if isinstance(irr.jumps, shocks.NoJumps) else f" {type(irr.jumps).__name__[:-5]} jumps"
         return f"TSI({trend}; season {season}; noise {irr.sd:.2f} {noise}{'; mult' if self.multiplicative else ''})"
 
 
@@ -113,7 +118,7 @@ class TSI(Generator):
     """A random trend + seasonality + irregular composition per series. Params are a ``TSIModel``."""
 
     name = "tsi"
-    param_types = {c.__name__: c for c in (TSIModel, Fourier, Irregular, *TRENDS, *shocks.TYPES)}
+    param_types = {c.__name__: c for c in (TSIModel, Fourier, Irregular, *TRENDS, *shocks.TYPES, *shocks.JUMP_TYPES)}
 
     def __init__(self, prior: dict | None = None):
         self.prior = {**PRIOR, **(prior or {})}
@@ -127,10 +132,13 @@ class TSI(Generator):
             _log_uniform(rng, pr["noise_sd"]), innovation, float(rng.uniform(*pr["t_df"])) if innovation == "t" else 0.0,
             shocks.sample(rng, pr), float(rng.uniform(*pr["ar"])) if rng.random() < pr["ar_prob"] else 0.0)
         level, scale = float(rng.uniform(*pr["level"])), _log_uniform(rng, pr["scale"])
+        log_amplitude = 0.0
         if rng.random() < pr["multiplicative_prob"]:
-            c = min(_log_uniform(rng, pr["log_amplitude"]), 0.999 * LOG_TREND_MAX / max(trend.max_slope(), 1e-12))
-            return TSIModel(trend, seasonals, irregular, 0.0, scale, c)
-        return TSIModel(trend, seasonals, irregular, level, scale)
+            log_amplitude = min(_log_uniform(rng, pr["log_amplitude"]), 0.999 * LOG_TREND_MAX / max(trend.max_slope(), 1e-12))
+            level = 0.0
+        # Jumps are drawn last, so everything else is what it was before they existed.
+        irregular = dataclasses.replace(irregular, jumps=shocks.sample_jumps(rng, pr))
+        return TSIModel(trend, seasonals, irregular, level, scale, log_amplitude)
 
     def _trend(self, rng):
         pr = self.prior

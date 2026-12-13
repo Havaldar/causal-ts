@@ -32,19 +32,29 @@ length, rng)` and `param_types`; `tests/test_interface.py` checks every generato
 `generators.REGISTRY` against the contract.
 
 Params: KernelSynth's are the composed kernel (a tree of `Sum`, `Product`, `Scaled` and the
-base kernels); MAR's are a `MARModel`: a list of `Component` core equations
+base kernels); Classical's are a `ClassicalModel`: a list of `Component` core equations
 `u_t = intercept + sum_i ar_i u_{t-i} + noise_scale e_t` (sum |ar| < 1), a shared filter
 `A(B)(1 - Phi B^s) y_t = u_t` (`shared_ar`, `seasonal_period`, `seasonal_coef`), a mixing scheme
-(`Independent`, `Segments`, `Softmax`) and a volatility model (`Constant`, `ARCH`, `GARCH`, `GJR`,
-`TGARCH`, `StochVol`).
+(`Independent`, `Segments`, `Softmax`), a volatility model (`Constant`, `ARCH`, `GARCH`, `GJR`,
+`TGARCH`, `StochVol`) and a jump model (`NoJumps`, `PoissonJumps`, `HawkesJumps`).
 
 ## Generators
 
 | Name | What it is |
 |---|---|
 | `kernel_synth` | Stationary KernelSynth: a probabilistic grammar composes a Gaussian-process kernel from continuous priors, then one exact FFT draw. Length-agnostic: a prefix of a long sample is distributed like a short one. Priors fitted to fev. |
-| `mar` | Mixture autoregressive (Wong & Li 2000), after Nixtla SynForecast's `MARGenerator`: a regime-switching AR core passed through one shared stationary filter (AR and seasonal). Regimes chosen independently each step, by contiguous segments with their own mix, or by a softmax of the recent standardised values; shocks with constant, ARCH, GARCH, GJR, TGARCH or stochastic volatility; normal / t / Laplace innovations. Series are stationary. Stable by construction for any switching; exact paths are prefix-consistent; ~1 ms per 2048 points (numba). Priors fitted to stationary economic and financial series. |
-| `tsi` | Trend + seasonality + irregular, after Nixtla SynForecast's `TSIGenerator`: a flat trend, a linear spline or its RBF-smoothed version (knots from t = 0 for as long as the series runs, at gaps of G U(0.5, 1.5) steps with G = 1024 / LogU(1, 1024), and an independent slope per knot on a time scale of its own), 0-3 random Fourier seasonal shapes (period within about 10% of a calendar or trading-day bar period, up to 10 harmonics with random coefficients, zero mean), and noise from the shared shock models (normal / t / Laplace, optional clustered volatility and AR(1)), combined additively or multiplicatively (additive in logs, so positive). Everything is defined per step rather than relative to the series' length, so prefixes are exact. ~1.5 ms per 2048 points. Not yet fitted. |
+| `classical` | Classical econometrics: a mixture autoregressive model (Wong & Li 2000), after Nixtla SynForecast's `MARGenerator`: a regime-switching AR core passed through one shared stationary filter (AR and seasonal). Regimes chosen independently each step, by contiguous segments with their own mix, or by a softmax of the recent standardised values; shocks with constant, ARCH, GARCH, GJR, TGARCH or stochastic volatility; normal / t / Laplace innovations; jumps from a Poisson or a self-exciting Hawkes process, which enter like shocks and so die away through the AR filter. Series are stationary. Stable by construction for any switching; exact paths are prefix-consistent; ~1 ms per 2048 points (numba). Priors fitted to stationary economic and financial series (jumps by hand). |
+| `tsi` | Trend + seasonality + irregular, after Nixtla SynForecast's `TSIGenerator`: a flat trend, a linear spline or its RBF-smoothed version (knots from t = 0 for as long as the series runs, at gaps of G U(0.5, 1.5) steps with G = 1024 / LogU(1, 1024), and an independent slope per knot on a time scale of its own), 0-3 random Fourier seasonal shapes (period within about 10% of a calendar or trading-day bar period, up to 10 harmonics with random coefficients, zero mean), and noise from the shared shock models (normal / t / Laplace, optional clustered volatility and AR(1), and Poisson or Hawkes jumps as one-step outliers), combined additively or multiplicatively (additive in logs, so positive). Everything is defined per step rather than relative to the series' length, so prefixes are exact. ~1.5 ms per 2048 points. Not yet fitted. |
+
+Jumps (`generators/shocks.py`, shared by Classical and TSI) are an additive term J_t: N_t jumps
+at step t, each of size scale * sign * |z| (z a unit-variance Laplace, t or normal draw, so scale
+is the root mean square size in shock sds; upward with probability `up`). `PoissonJumps` has
+N_t ~ Poisson(rate); `HawkesJumps` is a discrete-time Hawkes process, N_t ~ Poisson(lam_t) with
+lam_{t+1} = baseline + e^-decay (lam_t - baseline) + branching (1 - e^-decay) N_t, so each jump
+triggers `branching` more on average and jumps cluster. Counts and sizes have streams of their
+own, so prefixes stay exact. Prior, by hand: 60% none, 20% Poisson (rate LogU(0.001, 0.02) per
+step), 20% Hawkes (baseline LogU(0.0005, 0.005), branching U(0.3, 0.9), half-life LogU(2, 50)
+steps); sizes LogU(3, 10) sds, Laplace or t (df 3-6), upward with probability U(0.25, 0.75).
 
 ## Evaluation (`evaluation/`)
 
@@ -62,9 +72,9 @@ python -m evaluation.fev                              # download fev_bench (~650
 python -m evaluation.screen                           # which fev tasks a stationary GP can model
 python -m evaluation.econ                             # download the econ corpus (~60 MB)
 python -m evaluation.compare kernel_synth --plot      # fev: feature quantiles, held-out loss, plot
-python -m evaluation.compare mar --corpus econ --plot # econ: the same for MAR
+python -m evaluation.compare classical --corpus econ --plot  # econ: the same for Classical
 python -m generators.kernel_synth.fit_fev             # refit KernelSynth's priors
-python -m generators.mar.fit_econ                     # refit MAR's priors
+python -m generators.classical.fit_econ                     # refit Classical's priors
 ```
 
 ## Development

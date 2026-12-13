@@ -1,8 +1,9 @@
-"""Mixture autoregressive (MAR) series, after Wong & Li (2000) and Nixtla SynForecast's MARGenerator.
+"""Classical series: a mixture autoregressive (MAR) model, after Wong & Li (2000) and Nixtla
+SynForecast's MARGenerator, with volatility models and jumps in its shocks.
 
 A switching core, filtered by one shared linear filter (ar.py):
 
-    u_t = c_k + sum_i phi_{k,i} u_{t-i} + sigma_k e_t,      e_t = s_t z_t
+    u_t = c_k + sum_i phi_{k,i} u_{t-i} + sigma_k e_t,      e_t = s_t z_t + J_t
     A(B) (1 - Phi B^s) y_t = u_t
 
   - which regime k is active comes from a mixing scheme (mixing.py): an independent draw each
@@ -10,12 +11,15 @@ A switching core, filtered by one shared linear filter (ar.py):
   - the shocks have a volatility model (shocks.py): constant, ARCH, GARCH, GJR, TGARCH or
     stochastic volatility, each with unit stationary variance, driven by normal, Student t
     or Laplace z_t;
+  - jumps J_t (shocks.py) come from a Poisson or a self-exciting Hawkes process, with
+    heavy-tailed sizes in units of the shocks' sd; a jump enters the core like a shock, so it
+    is a spike that dies away through the AR filter, not a lasting shift in level;
   - stability is guaranteed by construction for every scheme: each core equation has
     sum |phi| < 1 and the shared filter is stationary (see ar.py for why that suffices).
 
 The output is the stationary y itself. Nothing depends on the series length: the chain starts
 at the model's mean and runs a burn-in set by the model, and shocks, regime draws, volatility
-noise and segments each come from their own stream, so for a given seed the series of length n
+noise, segments and jumps each come from their own stream, so for a given seed the series of length n
 is exactly the first n points of any longer one. Values are not standardised per series, since
 that would tie every point's scale to the length. The step loop is compiled with numba.
 """
@@ -35,7 +39,7 @@ from . import mixing as mx
 from .ar import Component, is_stationary_ar, moments, pacf_to_ar, stack
 
 PRIOR = {
-    # Fitted values come from generators/mar/fit_econ.py: a search minimising the distance
+    # Fitted values come from generators/classical/fit_econ.py: a search minimising the distance
     # between synthetic and real feature distributions on ~970 stationary economic and financial
     # series (FRED-MD/QD transformed per McCracken & Ng, M4 Finance/Macro log-differences, FRED
     # daily returns; evaluation/econ.py), then rounded by hand: probabilities to round shares,
@@ -78,6 +82,8 @@ PRIOR = {
     **shocks.DEFAULTS,
     "volatility": {"constant": 0.0, "arch": 0.2, "garch": 0.2, "gjr": 0.2, "tgarch": 0.2, "sv": 0.2},
     "garch_persistence": (0.97, 0.99), "sv_phi": (0.97, 0.99),
+    # Jumps: the shared defaults (shocks.DEFAULTS), by hand and not fitted: 60% none, 20%
+    # Poisson, 20% Hawkes.
     # Mixing schemes. fit: mostly independent switching (60%), segments and softmax 20% each -
     # persistent regimes are present in the data but not the rule. By hand: segment
     # lengths 30-1000 steps (log-uniform mean), concentration 0.1-1 (one regime per segment to
@@ -95,7 +101,7 @@ PRIOR = {
 
 
 @dataclass(frozen=True)
-class MARModel:
+class ClassicalModel:
     """Switching core equations, how the active one is chosen, the shocks' volatility, and the
     shared filter A(B)(1 - seasonal_coef B^seasonal_period) applied to the core's output."""
 
@@ -108,22 +114,35 @@ class MARModel:
     shared_ar: tuple[float, ...] = ()
     seasonal_period: int = 0
     seasonal_coef: float = 0.0
+    jumps: shocks.NoJumps | shocks.PoissonJumps | shocks.HawkesJumps = field(default_factory=shocks.NoJumps)
+
+    def shock_moments(self) -> tuple[float, float]:
+        """(mean, variance) of the shocks e_t = s_t z_t + J_t."""
+        jump_mean, jump_var = self.jumps.moments()
+        return jump_mean, 1.0 + jump_var
 
     def moments(self) -> tuple[float, float]:
-        """Exact (mean, variance) of y with independent regime draws (ar.moments)."""
-        return moments(self.components, self.shared_ar, self.seasonal_period, self.seasonal_coef)
+        """Exact (mean, variance) of y with independent regime draws (ar.moments). Shocks with a
+        mean m and variance v act as intercepts c_k + sigma_k m and noise scales sigma_k sqrt(v);
+        this is exact for jumps that are white noise (Poisson, or Hawkes with up = 1/2)."""
+        m, v = self.shock_moments()
+        comps = tuple(Component(c.weight, c.intercept + c.noise_scale * m, c.noise_scale * np.sqrt(v), c.ar)
+                      for c in self.components)
+        return moments(comps, self.shared_ar, self.seasonal_period, self.seasonal_coef)
 
     def __repr__(self):
         core = ", ".join(f"{c.weight:.2f}:AR({len(c.ar)})" for c in self.components)
         shared = (f" | AR({len(self.shared_ar)})" if self.shared_ar else "") + (f" S{self.seasonal_period}" if self.seasonal_period else "")
-        return f"MAR({core}{shared}; {type(self.mixing).__name__}, {type(self.volatility).__name__}, {self.innovation})"
+        jumps = "" if isinstance(self.jumps, shocks.NoJumps) else f", {type(self.jumps).__name__[:-5]} jumps"
+        return f"Classical({core}{shared}; {type(self.mixing).__name__}, {type(self.volatility).__name__}, {self.innovation}{jumps})"
 
 
 @lru_cache(maxsize=4096)  # models are hashable; generate() checks the same model when drawing and simulating
-def check(model: MARModel) -> None:
+def check(model: ClassicalModel) -> None:
     """Raise ValueError unless the model satisfies the conditions that make it stable (ar.py)."""
     check_innovation(model.innovation, model.t_df)
     model.volatility.check(abs_moment(model.innovation, model.t_df))
+    model.jumps.check()
     for c in model.components:
         if c.weight <= 0 or c.noise_scale < 0 or sum(abs(a) for a in c.ar) >= 1:
             raise ValueError(f"{c}: need weight > 0, noise_scale >= 0 and sum |ar| < 1")
@@ -133,7 +152,7 @@ def check(model: MARModel) -> None:
         raise ValueError("Softmax.coefs needs one row per component")
 
 
-def is_valid(model: MARModel) -> bool:
+def is_valid(model: ClassicalModel) -> bool:
     try:
         check(model)
         return True
@@ -181,16 +200,16 @@ def _run(n, pad, regime, gate, logw, u01, coefs, c, sigma, e, shared, period, ph
     return y[pad:]
 
 
-class MAR(Generator):
-    """A random mixture autoregressive model per series, simulated past a burn-in. Params are a ``MARModel``."""
+class Classical(Generator):
+    """A random mixture autoregressive model per series, simulated past a burn-in. Params are a ``ClassicalModel``."""
 
-    name = "mar"
-    param_types = {c.__name__: c for c in (MARModel, Component, *mx.TYPES, *shocks.TYPES)}
+    name = "classical"
+    param_types = {c.__name__: c for c in (ClassicalModel, Component, *mx.TYPES, *shocks.TYPES, *shocks.JUMP_TYPES)}
 
     def __init__(self, prior: dict | None = None):
         self.prior = {**PRIOR, **(prior or {})}
 
-    def sample_params(self, rng: np.random.Generator) -> MARModel:
+    def sample_params(self, rng: np.random.Generator) -> ClassicalModel:
         pr = self.prior
         k = int(rng.integers(1, pr["max_components"] + 1))
         components = tuple(self._component(rng, float(w)) for w in rng.dirichlet(np.full(k, pr["weights_concentration"])))
@@ -204,7 +223,8 @@ class MAR(Generator):
         innovation = shocks.pick(rng, pr["innovations"])
         mixing, volatility = mx.sample(rng, pr, k), shocks.sample(rng, pr)
         t_df = float(rng.uniform(*pr["t_df"])) if innovation == "t" else 0.0
-        return MARModel(components, mixing, volatility, innovation, t_df, shared, period, phi_s)
+        jumps = shocks.sample_jumps(rng, pr)  # drawn last, so the rest is what it was before jumps existed
+        return ClassicalModel(components, mixing, volatility, innovation, t_df, shared, period, phi_s, jumps)
 
     def _component(self, rng: np.random.Generator, weight: float) -> Component:
         """Core coefficients: a random direction scaled to sum |phi| = rho ~ U(core_persistence)."""
@@ -215,18 +235,20 @@ class MAR(Generator):
         return Component(weight, float(rng.normal(0, pr["intercept_scale"])),
                          float(np.exp(rng.uniform(*np.log(pr["noise_scale"])))), tuple(float(a) for a in ar))
 
-    def simulate(self, params: MARModel, length: int, rng: np.random.Generator) -> np.ndarray:
+    def simulate(self, params: ClassicalModel, length: int, rng: np.random.Generator) -> np.ndarray:
         check(params)
         w, c, sigma, coefs = stack(params.components)
         shared = np.asarray(params.shared_ar, float)
         core_burn = self.prior["burn_in"] + self.prior["burn_in_per_lag"] * (coefs.shape[1] + shared.size)
         burn = core_burn + params.seasonal_period
         n = burn + length
-        z_rng, u_rng, vol_rng, mix_rng = rng.spawn(4)  # separate streams: step t's draws don't depend on n
+        z_rng, u_rng, vol_rng, mix_rng, jump_rng = rng.spawn(5)  # separate streams: step t's draws don't depend on n
         z = innovations(z_rng, params.innovation, params.t_df, n)
         e = params.volatility.scales(z, vol_rng, abs_moment(params.innovation, params.t_df)) * z
+        if not isinstance(params.jumps, shocks.NoJumps):
+            e += params.jumps(n, jump_rng)
         u01 = u_rng.random(n)
-        mu_u = (w @ c) / (1 - (w @ coefs).sum())
+        mu_u = (w @ c + (w @ sigma) * params.shock_moments()[0]) / (1 - (w @ coefs).sum())
         mu_v = mu_u / (1 - shared.sum())
         if isinstance(params.mixing, mx.Softmax):
             gate, regime = np.asarray(params.mixing.coefs, float), np.zeros(0, np.int64)

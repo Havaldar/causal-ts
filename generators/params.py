@@ -1,6 +1,6 @@
 """Generator parameters as plain data: to and from JSON-ready dicts, and a schema of their fields.
 
-Parameters are frozen dataclasses, possibly nested (a kernel tree, a list of MAR components).
+Parameters are frozen dataclasses, possibly nested (a kernel tree, a list of mixture-AR components).
 ``to_dict`` tags each one with its class name so ``from_dict`` can rebuild it, and ``schema``
 lists every class's fields and types, e.g. for a diagnostics page that builds input fields.
 """

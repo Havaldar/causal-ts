@@ -1,7 +1,7 @@
 """Real data vs a generator: feature quantiles, seasonal periods, held-out loss, a plot.
 
     python -m evaluation.compare kernel_synth [--plot]        # fev tasks a stationary GP can model
-    python -m evaluation.compare mar --corpus econ [--plot]   # stationary economic series
+    python -m evaluation.compare classical --corpus econ [--plot]   # stationary economic series
 """
 
 import collections

@@ -1,6 +1,6 @@
 """The interface every generator implements.
 
-A generator is a distribution over models (a kernel, a set of MAR equations, ...) plus a way
+A generator is a distribution over models (a kernel, a set of mixture-AR equations, ...) plus a way
 to simulate a series from one model. It never holds a length: length is an argument, and
 nothing a generator draws depends on it.
 

@@ -1,6 +1,6 @@
-"""Fit MAR's prior to stationary economic and financial series (evaluation/econ.py).
+"""Fit the Classical generator's prior to stationary economic and financial series (evaluation/econ.py).
 
-    python -m generators.mar.fit_econ [n_random] [n_local]
+    python -m generators.classical.fit_econ [n_random] [n_local]
 
 Searches a dozen and a half interpretable knobs (probabilities and range ends) to minimise
 evaluation.score's loss with the econ features (shape, volatility clustering, tail weight).
@@ -20,7 +20,7 @@ from evaluation.features import features
 from evaluation.score import ECON_ATOMS, ECON_KEYS, Target
 from evaluation.search import nice, search
 
-from .generator import PRIOR, MAR
+from .generator import PRIOR, Classical
 
 N_SEARCH = 600  # task-balanced draws per candidate: stable quantiles at ~1 s per candidate
 
@@ -44,7 +44,7 @@ LENGTHS = TARGET.lengths(N_SEARCH, seed=0)
 
 
 def prior(t) -> dict:
-    """The MAR prior a knob setting stands for."""
+    """The Classical prior a knob setting stands for."""
     mixing = {"independent": t["p_independent"], "segments": t["p_segments"], "softmax": t["p_softmax"]}
     clustered = t["p_clustered"] / 5  # the five clustering models are hard to tell apart by these features: equal shares
     return {
@@ -78,17 +78,17 @@ def current():
 
 
 def evaluate(t):
-    gen = MAR(prior(t))  # common random numbers: every candidate uses seeds (1, i)
+    gen = Classical(prior(t))  # common random numbers: every candidate uses seeds (1, i)
     return TARGET.loss([features(gen.generate(n, (1, i)).values) for i, n in enumerate(LENGTHS)]), t
 
 
 if __name__ == "__main__":
     n_random, n_local = (int(a) for a in sys.argv[1:3]) if len(sys.argv) > 2 else (200, 60)
     top = search(evaluate, SPACE, current(), n_random, n_local, keep=5)
-    held = [(TARGET.score(MAR(prior(t))), t) for _, t in top]
+    held = [(TARGET.score(Classical(prior(t))), t) for _, t in top]
     (mean, sd, _), best = min(held, key=lambda r: r[0][0])
     rounded = {k: nice(v, k in PROBABILITY) for k, v in best.items()}
-    r_mean, r_sd, med = TARGET.score(MAR(prior(rounded)))
+    r_mean, r_sd, med = TARGET.score(Classical(prior(rounded)))
     print("held-out of the top 5:", [round(h[0][0], 4) for h in held])
     print(f"best {mean:.4f} +- {sd:.4f}; rounded {r_mean:.4f} +- {r_sd:.4f}")
     print("synthetic medians", {k: round(v, 2) for k, v in med.items()})
