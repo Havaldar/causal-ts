@@ -55,7 +55,7 @@ def test_generate_many(gen):
 
 def test_frame(gen):
     df = gen.generate_frame(3, (20, 40), seed=0, freq="h")
-    assert list(df.columns) == ["unique_id", "ds", "y"] and df["unique_id"].nunique() == 3
+    assert list(df.columns)[:3] == ["unique_id", "ds", "y"] and df["unique_id"].nunique() == 3
     assert (df.groupby("unique_id")["ds"].diff().dropna() == np.timedelta64(1, "h")).all()
 
 

@@ -45,6 +45,7 @@ base kernels); Classical's are a `ClassicalModel`: a list of `Component` core eq
 | `kernel_synth` | Stationary KernelSynth: a probabilistic grammar composes a Gaussian-process kernel from continuous priors, then one exact FFT draw. Length-agnostic: a prefix of a long sample is distributed like a short one. Priors fitted to fev. |
 | `classical` | Classical econometrics: a mixture autoregressive model (Wong & Li 2000), after Nixtla SynForecast's `MARGenerator`: a regime-switching AR core passed through one shared stationary filter (AR and seasonal). Regimes chosen independently each step, by contiguous segments with their own mix, or by a softmax of the recent standardised values; shocks with constant, ARCH, GARCH, GJR, TGARCH or stochastic volatility; normal / t / Laplace innovations; jumps from a Poisson or a self-exciting Hawkes process, which enter like shocks and so die away through the AR filter. Series are stationary. Stable by construction for any switching; exact paths are prefix-consistent; ~1 ms per 2048 points (numba). Priors fitted to stationary economic and financial series (jumps by hand). |
 | `tsi` | Trend + seasonality + irregular, after Nixtla SynForecast's `TSIGenerator`: a flat trend, a linear spline or its RBF-smoothed version (knots from t = 0 for as long as the series runs, at gaps of G U(0.5, 1.5) steps with G = 1024 / LogU(1, 1024), and an independent slope per knot on a time scale of its own), 0-3 random Fourier seasonal shapes (period within about 10% of a calendar or trading-day bar period, up to 10 harmonics with random coefficients, zero mean), and noise from the shared shock models (normal / t / Laplace, optional clustered volatility and AR(1), and Poisson or Hawkes jumps as one-step outliers), combined additively or multiplicatively (additive in logs, so positive). Everything is defined per step rather than relative to the series' length, so prefixes are exact. ~1.5 ms per 2048 points. Not yet fitted. |
+| `categorical` | A chain of labelled states and the numeric series they drive, both returned. Each step the chain decides whether to leave (a dwell law per state: geometric, Weibull or heavy-tailed Lomax) and then where to: ordered states move with their own decreasing profile up and down, so P(i -> j) never increases with the distance on either side at any step (staying included); unordered states by random costs, with rare moves. The matrix drifts (OU in logs), and transitions can follow seasonal cycles, momentum (moves run on; unordered: routines repeat), feedback from the numeric series and jumps in it (Poisson or Hawkes events that switch states). Each state shifts the numeric series' level and noise. Labels from a library of 16 schemas (credit ratings, machine status, sleep stages, market sessions, ...) with matching effects, or neutral or shuffled names. Prefix-exact; ~0.1 s per 100k points. Priors by hand. |
 
 Jumps (`generators/shocks.py`, shared by Classical and TSI) are an additive term J_t: N_t jumps
 at step t, each of size scale * sign * |z| (z a unit-variance Laplace, t or normal draw, so scale
@@ -55,6 +56,26 @@ triggers `branching` more on average and jumps cluster. Counts and sizes have st
 own, so prefixes stay exact. Prior, by hand: 60% none, 20% Poisson (rate LogU(0.001, 0.02) per
 step), 20% Hawkes (baseline LogU(0.0005, 0.005), branching U(0.3, 0.9), half-life LogU(2, 50)
 steps); sizes LogU(3, 10) sds, Laplace or t (df 3-6), upward with probability U(0.25, 0.75).
+
+### Categorical series (`generators/categorical/`)
+
+```python
+from generators import Categorical
+
+gen = Categorical()
+s = gen.generate(2000, seed=3)      # a CategoricalSeries
+s.states, s.labels, s.values        # state ids, their names, and the numeric series they drive
+gen.generate_frame(10, 512, seed=0) # unique_id, ds, y, state, label
+```
+
+`values` is the numeric series, so the interface and `generate_frame` work unchanged, and
+`CategoricalSeries` (a `Series`) adds `states`; `labels` reads names from `params.labels`. A
+`CategoricalModel` holds the labels and domain, how names were chosen (meaningful, neutral,
+shuffled), the moves (`Ordinal(up, down, pull, home)` or `Nominal(costs)`), the `Dwell` law, a
+`Drift`, `Season`s, `Momentum`, the `feedback` and `events` `Link`s, and the `Numeric` series
+(per-state `Effect`s: level in noise sds, noise multiple, half-life; Fourier seasonality; noise
+and jumps as in TSI). Feedback and events act one step later, so y_{t-1}, J_{t-1} -> s_t -> y_t is
+a causal loop with known coefficients. Schemas are in `schemas.py`; pass `schemas=` to use your own.
 
 ## Evaluation (`evaluation/`)
 

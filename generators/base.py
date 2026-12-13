@@ -76,10 +76,14 @@ class Generator(ABC):
                        freq: str | None = None, start: str = "2000-01-01"):
         """Long format (unique_id, ds, y), as Nixtla's tools expect. ``ds`` is an integer
         index, or timestamps from ``start`` when ``freq`` (a pandas alias) is given."""
+        return self.frame(self.generate_many(n_series, length, seed), freq, start)
+
+    @staticmethod
+    def frame(series: list[Series], freq: str | None = None, start: str = "2000-01-01"):
+        """The long-format frame of a list of series (see ``generate_frame``)."""
         import pandas as pd
 
-        series = self.generate_many(n_series, length, seed)
-        ids = np.repeat(np.arange(n_series), [len(s.values) for s in series])
+        ids = np.repeat(np.arange(len(series)), [len(s.values) for s in series])
         steps = np.concatenate([np.arange(len(s.values)) for s in series])
         ds = steps if freq is None else pd.date_range(start, periods=steps.max() + 1, freq=freq)[steps]
         return pd.DataFrame({"unique_id": ids, "ds": ds, "y": np.concatenate([s.values for s in series])})
