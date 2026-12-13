@@ -57,7 +57,7 @@ TYPES = (Independent, Segments, Softmax)
 
 
 def sample(rng, pr, k: int):
-    from .volatility import pick
+    from ..shocks import pick
 
     kind = "independent" if k == 1 else pick(rng, pr["mixing"])
     if kind == "segments":

@@ -30,12 +30,11 @@ from functools import lru_cache
 
 import numpy as np
 from numba import njit
-from scipy.signal import lfilter
-from scipy.special import gammaln
 
 from ..base import Generator
 from . import mixing as mx
-from . import volatility as vol
+from .. import shocks as vol
+from ..shocks import abs_moment, check_innovation, innovations
 from .ar import Component, filter_poly, is_stationary_ar, moments, pacf_to_ar, stack
 
 PRIOR = {
@@ -164,7 +163,7 @@ class MARModel:
         sd, rho = np.sqrt(var), self.growth_ar
         noise = (y - regime_mean) / sd
         if rho:
-            noise = lfilter([np.sqrt(1 - rho * rho)], [1, -rho], noise, zi=[rho * noise[0]])[0]
+            noise = vol.unit_ar1(noise, rho)
         growth = noise + np.clip((regime_mean - mean) / sd, -REGIME_DRIFT_MAX, REGIME_DRIFT_MAX) + self.drift
         x = np.cumsum(growth)
         return x if self.integration == "cumsum" else np.exp(self.log_vol * x)
@@ -189,27 +188,10 @@ class MARModel:
                 f"{type(self.volatility).__name__}, {self.innovation}{integrated})")
 
 
-def abs_moment(innovation: str, t_df: float) -> float:
-    """E|z| of the unit-variance innovation."""
-    if innovation == "t":
-        v = t_df
-        return float(2 * np.sqrt(v - 2) * np.exp(gammaln((v + 1) / 2) - gammaln(v / 2)) / (np.sqrt(np.pi) * (v - 1)))
-    return 1 / np.sqrt(2) if innovation == "laplace" else np.sqrt(2 / np.pi)
-
-
-def innovations(rng, model: MARModel, n: int) -> np.ndarray:
-    if model.innovation == "t":
-        return rng.standard_t(model.t_df, n) * np.sqrt((model.t_df - 2) / model.t_df)
-    if model.innovation == "laplace":
-        return rng.laplace(0, 1 / np.sqrt(2), n)
-    return rng.standard_normal(n)
-
-
 @lru_cache(maxsize=4096)  # models are hashable; generate() checks the same model when drawing and simulating
 def check(model: MARModel) -> None:
     """Raise ValueError unless the model satisfies the conditions that make it stable (ar.py)."""
-    if model.innovation not in ("normal", "t", "laplace") or (model.innovation == "t" and model.t_df <= 2):
-        raise ValueError(f"innovation must be normal, laplace or t with df > 2, got {model.innovation}, {model.t_df}")
+    check_innovation(model.innovation, model.t_df)
     model.volatility.check(abs_moment(model.innovation, model.t_df))
     for c in model.components:
         if c.weight <= 0 or c.noise_scale < 0 or sum(abs(a) for a in c.ar) >= 1:
@@ -318,7 +300,7 @@ class MAR(Generator):
         burn = core_burn + params.seasonal_period
         n = burn + length
         z_rng, u_rng, vol_rng, mix_rng = rng.spawn(4)  # separate streams: step t's draws don't depend on n
-        z = innovations(z_rng, params, n)
+        z = innovations(z_rng, params.innovation, params.t_df, n)
         e = params.volatility.scales(z, vol_rng, abs_moment(params.innovation, params.t_df)) * z
         u01 = u_rng.random(n)
         mu_u = (w @ c) / (1 - (w @ coefs).sum())

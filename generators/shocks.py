@@ -1,4 +1,5 @@
-"""Conditional volatility of the shocks: e_t = s_t z_t, z_t iid with unit variance.
+"""Shocks shared by the generators: e_t = s_t z_t, with z_t iid unit-variance innovations
+(normal, Student t or Laplace) and s_t a conditional volatility model.
 
 Every model is parameterised so that the stationary E[e_t^2] = 1: the constant (omega) is
 derived from the other parameters, not a parameter itself. So a component's noise_scale is
@@ -15,6 +16,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from numba import njit
+from scipy.special import gammaln
 from scipy.signal import lfilter
 
 
@@ -179,3 +181,55 @@ def pick(rng, table: dict):
     """A key of ``table`` with probability proportional to its value."""
     keys, w = zip(*table.items())
     return keys[int(np.searchsorted(np.cumsum(w), rng.random() * sum(w), side="right"))]
+
+
+INNOVATIONS = ("normal", "t", "laplace")
+
+
+def abs_moment(innovation: str, t_df: float) -> float:
+    """E|z| of the unit-variance innovation."""
+    if innovation == "t":
+        v = t_df
+        return float(2 * np.sqrt(v - 2) * np.exp(gammaln((v + 1) / 2) - gammaln(v / 2)) / (np.sqrt(np.pi) * (v - 1)))
+    return 1 / np.sqrt(2) if innovation == "laplace" else np.sqrt(2 / np.pi)
+
+
+def innovations(rng, innovation: str, t_df: float, n: int) -> np.ndarray:
+    """n iid unit-variance innovations."""
+    if innovation == "t":
+        return rng.standard_t(t_df, n) * np.sqrt((t_df - 2) / t_df)
+    if innovation == "laplace":
+        return rng.laplace(0, 1 / np.sqrt(2), n)
+    return rng.standard_normal(n)
+
+
+def check_innovation(innovation: str, t_df: float) -> None:
+    if innovation not in INNOVATIONS or (innovation == "t" and not t_df > 2):
+        raise ValueError(f"innovation must be normal, laplace or t with df > 2, got {innovation}, {t_df}")
+
+
+def shocks(rng, innovation: str, t_df: float, volatility, n: int) -> np.ndarray:
+    """n unit-variance shocks e_t = s_t z_t; the innovations and the volatility model draw
+    from separate streams, so step t's values don't depend on n."""
+    z_rng, vol_rng = rng.spawn(2)
+    z = innovations(z_rng, innovation, t_df, n)
+    return volatility.scales(z, vol_rng, abs_moment(innovation, t_df)) * z
+
+
+# Default ranges for sampling a volatility model (sample above): the usual empirical ones
+# for financial returns (persistence alpha + beta ~ 0.8-0.99, alpha small). Generators that
+# fit these (MAR) override them in their own prior.
+DEFAULTS = {
+    "volatility": {"constant": 1.0},
+    "arch_order": 3, "arch_persistence": (0.1, 0.7),
+    "garch_persistence": (0.8, 0.99), "garch_alpha_share": (0.05, 0.3),
+    "gjr_alpha": (0.01, 0.1), "gjr_gamma": (0.02, 0.2),
+    "tgarch_alpha": (0.02, 0.2), "tgarch_beta": (0.6, 0.95),
+    "sv_phi": (0.8, 0.99), "sv_sigma": (0.1, 0.5),
+}
+
+def unit_ar1(e: np.ndarray, phi: float) -> np.ndarray:
+    """x_t = phi x_{t-1} + sqrt(1 - phi^2) e_t from x_0 = e_0: unit variance from the first step
+    for unit-variance e, and causal, so a prefix of e gives a prefix of x."""
+    c = np.sqrt(1 - phi * phi)
+    return lfilter([c], [1, -phi], e, zi=[(1 - c) * e[0]])[0]

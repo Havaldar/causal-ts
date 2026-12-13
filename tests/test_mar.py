@@ -4,7 +4,8 @@ import pytest
 from generators.base import streams
 from generators.mar import (ARCH, GARCH, GJR, MAR, TGARCH, Component, Constant, Independent, MARModel, Segments,
                             Softmax, StochVol, is_valid, pacf_to_ar)
-from generators.mar.generator import REGIME_DRIFT_MAX, abs_moment, innovations
+from generators.mar.generator import REGIME_DRIFT_MAX
+from generators.shocks import abs_moment, innovations
 
 CORE = (Component(0.7, 1.0, 0.5, (0.6, -0.2)), Component(0.3, -2.0, 1.5, (0.3,)))
 VOLS = [Constant(), ARCH((0.3, 0.2)), GARCH(0.1, 0.85), GJR(0.05, 0.15, 0.8), TGARCH(0.03, 0.12, 0.85), StochVol(0.95, 0.3)]
@@ -22,7 +23,7 @@ def test_pacf_gives_stationary_ar():
 def test_volatility_has_unit_variance(volatility, innovation):
     model = MARModel(CORE, volatility=volatility, innovation=innovation, t_df=6.0)
     rng = np.random.default_rng(2)
-    z = innovations(rng, model, 400_000)
+    z = innovations(rng, model.innovation, model.t_df, 400_000)
     e = volatility.scales(z, rng, abs_moment(innovation, 6.0)) * z
     assert abs(np.mean(e**2) - 1) < 0.05
 
@@ -31,7 +32,7 @@ def test_abs_moment():
     rng = np.random.default_rng(4)
     for innovation in ("normal", "t", "laplace"):
         model = MARModel(CORE, innovation=innovation, t_df=5.0)
-        assert abs(np.abs(innovations(rng, model, 1_000_000)).mean() - abs_moment(innovation, 5.0)) < 0.005
+        assert abs(np.abs(innovations(rng, model.innovation, model.t_df, 1_000_000)).mean() - abs_moment(innovation, 5.0)) < 0.005
 
 
 @pytest.mark.parametrize("volatility", [Constant(), GARCH(0.1, 0.85), StochVol(0.95, 0.3)], ids=lambda v: type(v).__name__)
