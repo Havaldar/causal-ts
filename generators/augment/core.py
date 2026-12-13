@@ -205,8 +205,24 @@ def check_track(track: Track, length: int, name: str) -> None:
 
 def noise_streams(seed: Seed, n: int) -> list[np.random.Generator]:
     """One noise stream per step: the third child of the seed (generators use the first two),
-    split per step, so step i's stream doesn't depend on how many steps there are."""
-    return [np.random.default_rng(s) for s in np.random.SeedSequence(seed).spawn(3)[2].spawn(n)]
+    split per step, so step i's stream doesn't depend on how many steps there are. Each is made
+    when a step first draws from it (half the steps never do)."""
+    return [_LazyGenerator(seed, (2, i)) for i in range(n)]
+
+
+class _LazyGenerator:
+    """default_rng(SeedSequence(seed).spawn(...) child ``spawn_key``), built on first use:
+    SeedSequence(seed, spawn_key=(2, i)) is exactly SeedSequence(seed).spawn(3)[2].spawn(n)[i]."""
+
+    __slots__ = ("_seed", "_key", "_rng")
+
+    def __init__(self, seed, key):
+        self._seed, self._key, self._rng = seed, key, None
+
+    def __getattr__(self, name):
+        if self._rng is None:
+            self._rng = np.random.default_rng(np.random.SeedSequence(self._seed, spawn_key=self._key))
+        return getattr(self._rng, name)
 
 
 def _children(key: int, n: int) -> list[np.random.Generator]:
@@ -229,35 +245,103 @@ def running_reference(x: np.ndarray, window: int = 256) -> tuple[np.ndarray, np.
     return mean, np.maximum(np.sqrt(var), floor)
 
 
-@njit(cache=True)
 def running_quantile(x, q, window, min_count):
     """The q-quantile (linear interpolation) of the last ``window`` values up to and including
-    each step; NaN until ``min_count`` values have been seen. O(n window), causal."""
+    each step; NaN until ``min_count`` values have been seen. Causal. Windows up to 1024 keep a
+    sorted copy of the window (O(n window) but fast); longer ones rank all values once and count
+    those in the window with a Fenwick tree (O(n log n) whatever the window)."""
+    x = np.ascontiguousarray(x, dtype=float)
+    if window <= 1024:
+        return _running_quantile_sorted(x, float(q), int(window), int(min_count))
+    order = np.argsort(x, kind="stable")
+    rank = np.empty(x.size, np.int64)
+    rank[order] = np.arange(x.size)
+    return _running_quantile(x, order, rank, float(q), int(window), int(min_count))
+
+
+@njit(cache=True)
+def _running_quantile_sorted(x, q, window, min_count):
+    """A sorted copy of the window, updated in place: O(n window) moves, fast for short windows."""
     n = x.size
     out = np.full(n, np.nan)
     buf = np.empty(window)
     m = 0
     for t in range(n):
-        if m == window:  # drop the value leaving the window
-            old = x[t - window]
-            j = 0
-            while buf[j] != old:
-                j += 1
-            buf[j:m - 1] = buf[j + 1:m].copy()
-            m -= 1
         v = x[t]
-        j = m
-        while j > 0 and buf[j - 1] > v:
-            buf[j] = buf[j - 1]
-            j -= 1
-        buf[j] = v
-        m += 1
+        if m == window:  # replace the value leaving the window by v, keeping buf sorted
+            old = x[t - window]
+            lo, hi = 0, m
+            while lo < hi:  # first index with buf >= old
+                mid = (lo + hi) // 2
+                if buf[mid] < old:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            j = lo
+            if v >= old:
+                while j + 1 < m and buf[j + 1] < v:
+                    buf[j] = buf[j + 1]
+                    j += 1
+            else:
+                while j > 0 and buf[j - 1] > v:
+                    buf[j] = buf[j - 1]
+                    j -= 1
+            buf[j] = v
+        else:
+            j = m
+            while j > 0 and buf[j - 1] > v:
+                buf[j] = buf[j - 1]
+                j -= 1
+            buf[j] = v
+            m += 1
         if m >= min_count:
             pos = q * (m - 1)
             lo = int(np.floor(pos))
             hi = min(lo + 1, m - 1)
             out[t] = buf[lo] + (pos - lo) * (buf[hi] - buf[lo])
     return out
+
+
+@njit(cache=True)
+def _running_quantile(x, order, rank, q, window, min_count):
+    n = x.size
+    out = np.full(n, np.nan)
+    tree = np.zeros(n + 1, np.int64)
+    top = 1
+    while top * 2 <= n:
+        top *= 2
+    for t in range(n):
+        i = rank[t] + 1
+        while i <= n:
+            tree[i] += 1
+            i += i & -i
+        if t >= window:
+            i = rank[t - window] + 1
+            while i <= n:
+                tree[i] -= 1
+                i += i & -i
+        m = min(t + 1, window)
+        if m >= min_count:
+            pos = q * (m - 1)
+            lo = int(np.floor(pos))
+            hi = min(lo + 1, m - 1)
+            a = x[order[_kth(tree, top, n, lo + 1)]]
+            b = x[order[_kth(tree, top, n, hi + 1)]] if hi != lo else a
+            out[t] = a + (pos - lo) * (b - a)
+    return out
+
+
+@njit(cache=True)
+def _kth(tree, top, n, k):
+    """The rank (0-based) of the k-th smallest counted value, by binary lifting."""
+    pos, step = 0, top
+    while step > 0:
+        nxt = pos + step
+        if nxt <= n and tree[nxt] < k:
+            pos = nxt
+            k -= tree[nxt]
+        step //= 2
+    return pos
 
 
 def log_uniform(rng, bounds) -> float:

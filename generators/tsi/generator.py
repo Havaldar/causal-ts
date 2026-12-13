@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 import numpy as np
 
@@ -167,7 +168,7 @@ class TSI(Generator):
         sd of seasonality plus noise around it (jumps included), sd(S + I) = sqrt(sum amplitude^2 / 2
         + sd^2 (1 + jump variance)); when multiplicative, the log-normal sd of
         exp(log_amplitude (S + I)) times the trend's level."""
-        trend = params.trend(np.arange(length, dtype=float))
+        trend = _trend_path(params.trend, length)
         irr = params.irregular
         sd = np.sqrt(sum(s.amplitude ** 2 / 2 for s in params.seasonals) + irr.sd ** 2 * (1 + irr.jumps.moments()[1]))
         if params.multiplicative:
@@ -179,12 +180,21 @@ class TSI(Generator):
     def simulate(self, params: TSIModel, length: int, rng: np.random.Generator) -> np.ndarray:
         params.check()
         t = np.arange(length, dtype=float)
-        x = params.trend(t) + params.irregular(length, rng)
+        x = _trend_path(params.trend, length) + params.irregular(length, rng)
         for s in params.seasonals:
             x += s(t)
         if params.multiplicative:
             return params.scale * np.exp(params.log_amplitude * x)
         return params.scale * (params.level + x)
+
+
+@lru_cache(maxsize=16)
+def _trend_path(trend, length: int) -> np.ndarray:
+    """T(0..length-1), cached (read-only): simulate and reference both need it, and a spline
+    trend is a good share of a series' cost."""
+    out = trend(np.arange(length, dtype=float))
+    out.flags.writeable = False
+    return out
 
 
 def _log_uniform(rng, bounds) -> float:

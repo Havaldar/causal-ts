@@ -40,24 +40,44 @@ def _check(cond: bool, settings, msg: str):
         raise ValueError(f"{settings}: {msg}")
 
 
-def _laplace(rng, n):
-    """n unit-variance Laplace draws."""
-    return rng.laplace(0.0, 1 / np.sqrt(2), n)
+def _events(n: int, rate: float, rng) -> tuple[np.ndarray, np.ndarray]:
+    """Steps where an event happens (each with probability ``rate``), and for each a fresh
+    uniform to size it: one uniform u_t per step, an event where u_t < rate, and then u_t / rate
+    is uniform on [0, 1) and independent of which steps had events. One draw per step from one
+    stream, so the first n steps are the same at any length."""
+    u = rng.random(n)
+    hits = np.flatnonzero(u < rate)
+    return hits, u[hits] / rate if rate > 0 else u[hits]
+
+
+def _signed_laplace(v: np.ndarray, up: float) -> np.ndarray:
+    """Unit-variance Laplace draws from uniforms v, positive with probability ``up``: the sign
+    from v < up, the size (exponential, mean 1 / sqrt 2) from where v falls within its side."""
+    pos = v < up
+    w = np.where(pos, v / max(up, 1e-300), (v - up) / max(1 - up, 1e-300))
+    return np.where(pos, 1.0, -1.0) * -np.log1p(-np.minimum(w, 1 - 1e-16)) / np.sqrt(2)
 
 
 def _geometric_runs(n: int, rate: float, mean_duration: float, rng) -> np.ndarray:
     """A boolean mask of runs: each step starts a run with probability ``rate``; a run lasts a
-    geometric number of steps (>= 1) with mean ``mean_duration``. Onsets and durations are drawn
-    per step from streams of their own, so the mask's start doesn't depend on n; runs that
+    geometric number of steps (>= 1) with mean ``mean_duration``. The i-th run's duration is the
+    i-th draw of a stream of its own, so the mask's start doesn't depend on n; runs that
     overlap merge."""
-    onset_rng, duration_rng = rng.spawn(2)
-    onsets = np.flatnonzero(onset_rng.random(n) < rate)
+    onsets, u = _events(n, rate, rng)
     p = 1.0 / max(mean_duration, 1.0)
-    durations = np.ceil(np.log1p(-duration_rng.random(n)) / np.log1p(-p)) if p < 1 else np.ones(n)
-    out = np.zeros(n, bool)
-    for t in onsets:
-        out[t:t + max(int(durations[t]), 1)] = True
-    return out
+    durations = np.maximum(np.ceil(np.log1p(-u) / np.log1p(-p)), 1).astype(np.int64) if p < 1 else np.ones(onsets.size, np.int64)
+    depth = np.zeros(n + 1, np.int64)  # +1 where a run starts, -1 where it ends; covered where the sum > 0
+    np.add.at(depth, onsets, 1)
+    np.add.at(depth, np.minimum(onsets + durations, n), -1)
+    return np.cumsum(depth[:n]) > 0
+
+
+def _constant(a: np.ndarray, n: int) -> np.ndarray | None:
+    """``a`` reshaped to n steps if all its values are equal (a model with a constant reference,
+    e.g. a stationary one), else None. Saves work on the reference for steps that transform it."""
+    if not len(a) or (a[0] != a[-1]) or np.any(a != a[0]):
+        return None
+    return np.full(n, a[0])
 
 
 def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
@@ -91,11 +111,13 @@ class Spikes(Step):
         return SpikeSettings(log_uniform(rng, pr["rate"]), log_uniform(rng, pr["size"]), float(rng.uniform(*pr["up"])))
 
     def apply(self, p, track, rng, context):
-        n = len(track)
-        hit_rng, size_rng, sign_rng = rng.spawn(3)
-        hits = hit_rng.random(n) < p.rate
-        sizes = p.size * np.abs(_laplace(size_rng, n)) * np.where(sign_rng.random(n) < p.up, 1.0, -1.0)
-        return track.replace(values=track.values + hits * sizes * track.scale)
+        hits, v = _events(len(track), p.rate, rng)
+        if not hits.size:
+            return track
+        sizes = p.size * _signed_laplace(v, p.up)
+        values = track.values.copy()
+        values[hits] += sizes * track.scale[hits]
+        return track.replace(values=values)
 
 
 # Flip
@@ -318,13 +340,12 @@ class Mix(Step):
         return MixSettings(tuple(float(w) for w in weights), tuple(int(s) for s in seeds), sources)
 
     def apply(self, p, track, rng, context):
-        from .. import REGISTRY
         from .core import initial_track
 
         n = len(track)
         tracks = [track]
         for seed, source in zip(p.seeds, p.sources):
-            gen = context.generator if source == "" else REGISTRY[source]()
+            gen = context.generator if source == "" else _generator(source)
             s = gen.generate(n, seed)
             tracks.append(initial_track(gen, s.params, s.values))
         if n == 0:
@@ -373,11 +394,17 @@ class Stretch(Step):
         if self.input_length(p, n) > m:
             raise ValueError(f"stretch by {p.factor} needs {self.input_length(p, n)} steps for {n}, got {m}")
         pos = np.arange(n) / p.factor
-        src = np.arange(m)
-        lo = np.floor(pos).astype(int)
+        lo = np.minimum(pos.astype(np.int64), max(m - 1, 0))
         hi = np.minimum(lo + 1, m - 1)
-        return Track(np.interp(pos, src, track.values), track.observed[lo] & track.observed[hi],
-                     np.interp(pos, src, track.level), np.interp(pos, src, track.scale))
+        w = pos - lo
+
+        def at(a):
+            a_lo = a[lo]
+            return a_lo + w * (a[hi] - a_lo)
+
+        level, scale = (_constant(track.level, n), _constant(track.scale, n))
+        return Track(at(track.values), track.observed[lo] & track.observed[hi],
+                     at(track.level) if level is None else level, at(track.scale) if scale is None else scale)
 
 
 # Aggregate
@@ -412,13 +439,15 @@ class Aggregate(Step):
         def blocks(a):
             return a[:n * b].reshape(n, b)
 
-        k = b if p.how == "sum" else 1.0
-        values = blocks(track.values).mean(axis=1) * k
-        level = blocks(track.level).mean(axis=1) * k
+        k = 1.0 if p.how == "sum" else 1 / b
+        values = blocks(track.values).sum(axis=1) * k
         # the spread of a sum of b roughly independent values grows like sqrt(b) (an upper
         # bound would be b, for perfectly correlated ones)
-        scale = np.sqrt((blocks(track.scale) ** 2).mean(axis=1) * b) * (1.0 if p.how == "sum" else 1 / b)
-        return Track(values, blocks(track.observed).all(axis=1), level, scale)
+        lvl, scl = _constant(track.level, n), _constant(track.scale, n)
+        level = blocks(track.level).sum(axis=1) * k if lvl is None else lvl * b * k
+        scale = np.sqrt(np.einsum("ij,ij->i", blocks(track.scale), blocks(track.scale))) * k if scl is None else scl * np.sqrt(b) * k
+        observed = blocks(track.observed).all(axis=1) if not track.observed.all() else np.ones(n, bool)
+        return Track(values, observed, level, scale)
 
 
 # Warp
@@ -475,9 +504,15 @@ class Warp(Step):
         if not len(track):
             return track
         l0, s0 = track.level[0], track.scale[0]
-        level = p(track.level, l0, s0)
-        scale = np.abs(p(track.level + track.scale, l0, s0) - p(track.level - track.scale, l0, s0)) / 2
-        return track.replace(values=p(track.values, l0, s0), level=level, scale=np.maximum(scale, 1e-12 * s0))
+        n = len(track)
+        lvl, scl = _constant(track.level, n), _constant(track.scale, n)
+        if lvl is not None and scl is not None:  # a constant reference: warp three numbers, not three arrays
+            lvl, lo, hi = p(np.array([l0, l0 - s0, l0 + s0]), l0, s0)
+            level, scale = np.full(n, lvl), np.full(n, max(abs(hi - lo) / 2, 1e-12 * s0))
+        else:
+            level = p(track.level, l0, s0)
+            scale = np.maximum(np.abs(p(track.level + track.scale, l0, s0) - p(track.level - track.scale, l0, s0)) / 2, 1e-12 * s0)
+        return track.replace(values=p(track.values, l0, s0), level=level, scale=scale)
 
 
 # Sensor faults
@@ -528,10 +563,11 @@ class Stuck(_Fault):
     settings = StuckSettings
 
     def apply(self, p, track, rng, context):
-        y = track.values.copy()
-        for a, b in _runs(self.runs(p, track, rng)):
-            y[a:b] = y[a - 1] if a > 0 else y[0]
-        return track.replace(values=y)
+        stuck = self.runs(p, track, rng)
+        if not stuck.any():
+            return track
+        last_good = np.maximum.accumulate(np.where(stuck, -1, np.arange(len(track))))  # -1 before the first good step
+        return track.replace(values=track.values[np.maximum(last_good, 0)])
 
 
 class Dropout(_Fault):
@@ -586,8 +622,11 @@ class LevelShift(Step):
 
     def apply(self, p, track, rng, context):
         n = len(track)
-        hit_rng, size_rng = rng.spawn(2)
-        jumps = (hit_rng.random(n) < p.rate) * p.size * _laplace(size_rng, n)
+        hits, v = _events(n, p.rate, rng)
+        if not hits.size:
+            return track
+        jumps = np.zeros(n)
+        jumps[hits] = p.size * _signed_laplace(v, 0.5)
         if p.mode == "add":
             shift = np.cumsum(jumps * track.scale)
             return track.replace(values=track.values + shift, level=track.level + shift)
@@ -638,6 +677,17 @@ class Smooth(Step):
 
         out, _ = lfilter([a], [1, -(1 - a)], y, zi=[(1 - a) * y[0]])
         return track.replace(values=out)
+
+
+_GENERATORS: dict = {}
+
+
+def _generator(name):
+    """A registered generator with its default prior, made once."""
+    if name not in _GENERATORS:
+        from .. import REGISTRY
+        _GENERATORS[name] = REGISTRY[name]()
+    return _GENERATORS[name]
 
 
 STEPS: dict[str, type[Step]] = {s.name: s for s in (Spikes, Flip, Clip, Quantize, Reverse, Mix, Stretch, Aggregate,

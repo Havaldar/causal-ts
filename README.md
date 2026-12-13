@@ -129,6 +129,13 @@ prefix-based training nor the categorical generator's linked series. `Stretch` a
 change the number of steps, so the base series is generated as long as they need.
 `examples/augmentations.py` draws each step before and after (`examples/augmentations.png`).
 
+Speed: most steps take well under 0.1 ms on 2048 points and about 0.2-1.5 ms on 100k (one or
+two vectorised passes; events such as spikes, breaks and fault runs draw one uniform per step and
+size each event from it). The exceptions are `Mix`, which costs as much as generating its extra
+series; `Aggregate`, whose input is `block` times longer; and `Clip` with a running quantile,
+which keeps a sorted window (up to ~11 ms per 100k points at a 512-step window; windows over
+1024 switch to an O(n log n) Fenwick tree). `examples/augmentation_timing.py` prints the numbers.
+
 ## Evaluation (`evaluation/`)
 
 Two real corpora, each scored by the distance between real and synthetic feature distributions
