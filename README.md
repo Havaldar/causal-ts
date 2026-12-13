@@ -84,9 +84,9 @@ steps, in what order and how often is left open: there is no routing or default 
 
 ```python
 from generators import TSI
-from generators.augment import Augmented, Clip, Quantize, Missing
+from generators.augment import Augmented, Clip, Quantize, Missingness
 
-gen = Augmented(TSI(), [Clip(), Quantize(), Missing()])   # applies the steps in order; still a Generator
+gen = Augmented(TSI(), [Clip(), Quantize(), Missingness()])   # applies the steps in order; still a Generator
 s = gen.generate(512, seed=7)
 s.values, s.observed          # values, and False where missing (values stay finite, never NaN)
 s.base                        # the series before the steps: exactly TSI().generate(n, 7), e.g. with states
@@ -118,7 +118,6 @@ end leaves the others as they were. Priors are by hand; pass `prior=` to a step 
 | `Warp` | monotone map of (y - level(0)) / scale(0): inverse Box-Cox (positive, skewed) or sinh-arcsinh (skew, tails) | 60% Box-Cox (40% of them exp), 40% sinh-arcsinh |
 | `Stuck` | runs frozen at the last value | rate LogU(1e-4, 5e-3), mean run LogU(3, 100) |
 | `Dropout` | runs at 0 (still observed) | rate LogU(1e-4, 5e-3), mean run LogU(1, 30) |
-| `Missing` | runs marked unobserved | rate LogU(1e-4, 1e-2), mean run LogU(1, 50) |
 | `LevelShift` | permanent breaks, additive (size * scale_t) or multiplicative | rate LogU(2e-4, 5e-3); 70% add LogU(0.5, 5) sd, 30% log ratio LogU(0.05, 0.7) |
 | `Smooth` | trailing moving average or first-order lag | window LogU(2, 12) or half-life LogU(0.5, 10) |
 
@@ -135,6 +134,32 @@ size each event from it). The exceptions are `Mix`, which costs as much as gener
 series; `Aggregate`, whose input is `block` times longer; and `Clip` with a running quantile,
 which keeps a sorted window (up to ~11 ms per 100k points at a 512-step window; windows over
 1024 switch to an O(n log n) Fenwick tree). `examples/augmentation_timing.py` prints the numbers.
+
+### Missingness (`generators/augment/missingness.py`)
+
+Steps that only mark values unobserved (`observed = False`, values left in place, never NaN), one
+per cause, plus `Missingness`, which turns each cause on or off per series and adds up their gaps.
+Thresholds come from the model's reference, never the finished series, and every cause keeps
+prefixes exact. The old `Missing` step (geometric runs from a rate) is replaced by the chain below;
+its settings are now `MissingSettings(observed, missing, law, shape, max_gap)`.
+
+| Step | Cause | Prior (by hand) |
+|---|---|---|
+| `RandomMissing` | each point drops with a fixed chance (completely at random) | rate LogU(0.002, 0.2) |
+| `Missing` | stretches from a two-state chain, observed <-> missing, using the categorical generator's dwell laws: observed stretches geometric, gaps geometric, Weibull or Lomax with a short mean, optionally cut at `max_gap` | observed LogU(30, 3000), gaps LogU(1.5, 50) steps; Lomax 50% (tail U(1.2, 2.5)), Weibull 25% (shape U(0.4, 0.9)), geometric 25%; cut at LogU(3, 30) x mean half the time |
+| `ScheduledGaps` | a window every period, or every k-th step: nights, weekends, market closures, duty cycles | 9 patterns (every k-th, hourly nights / weekends / both, daily weekends, minute and hourly market hours, 15-minute nights, generic shifts); random phase; 20% keep U(0.02, 0.3) of windows |
+| `StateGaps` | gaps while another variable is in some states: the lowest-level states (off, fault, offline), the highest, or the shortest-lived; the series' own states when it is categorical, else a categorical chain of its own | lowest 60%, shortest 25%, highest 15%; 1 state (25%: 2); always 60%, else prob U(0.5, 1); own states 70% |
+| `ValueGaps` | gaps where the value is past level + z sd (missing not at random): out of range above, small values unrecorded below; hard or soft | above / below 50 / 50, z U(0.5, 2.5); prob 1 for 70%; soft 50% over LogU(0.05, 1) sd |
+| `LateStart` | nothing observed before a start step | start LogU(5, 1000) steps |
+| `ReportingRate` | every k-th step reported before a change step, every step (or every j-th) after; the value at the step or the stride's mean | coarse LogU(2, 30), fine 1 (75%); change LogU(20, 2000); 20% the other way; 40% means |
+| `Missingness` | several causes at once, each on with its own chance | value 15%, state 10%, scheduled 15%, stretches 40%, random 30%, reporting 10%, late start 20% |
+
+Each cause has a stream of its own inside `Missingness`, so turning one on leaves the others'
+settings and draws as they were; sub-priors go under the cause's name
+(`Missingness({"missing": {"observed": (100, 1000)}})`). Speed: under 1.5 ms per 100k points
+for every cause but `StateGaps`, which runs a categorical chain when the series has no states of
+its own (median ~55 ms per 100k; its prior turns the chain's feedback and events off so only the
+states are simulated). `examples/missingness.py` draws each cause (`examples/missingness.png`).
 
 ## Evaluation (`evaluation/`)
 

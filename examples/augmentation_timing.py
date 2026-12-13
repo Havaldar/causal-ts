@@ -9,7 +9,7 @@ import time
 import numpy as np
 
 from generators import REGISTRY, Classical
-from generators.augment import STEPS, Augmented, Context, initial_track
+from generators.augment import STEPS, TRANSFORMS, Augmented, Context, initial_track
 from generators.augment.core import noise_streams
 from generators.base import streams
 
@@ -49,10 +49,10 @@ def chain(names, sizes=((2048, 60), (100_000, 5))):
 if __name__ == "__main__":
     per_step(64, 2)  # compile the numba parts
     res = {n: per_step(n) for n in (2048, 100_000)}
-    print(f"{'step':12s} {'2048 med':>9s} {'max':>7s} {'100k med':>9s} {'max':>7s}   (ms)")
+    print(f"{'step':14s} {'2048 med':>9s} {'max':>7s} {'100k med':>9s} {'max':>7s}   (ms)")
     for k in STEPS:
         (a, b), (c, d) = res[2048][k], res[100_000][k]
-        print(f"{k:12s} {a:9.3f} {b:7.3f} {c:9.2f} {d:7.2f}")
-    names = [k for k in STEPS if k not in ("mix", "stretch", "aggregate")]
+        print(f"{k:14s} {a:9.3f} {b:7.3f} {c:9.2f} {d:7.2f}")
+    names = [k for k in TRANSFORMS if k not in ("mix", "stretch", "aggregate")]
     print(f"\nA generator alone and with {len(names)} steps ({', '.join(names)}):")
     chain(names)

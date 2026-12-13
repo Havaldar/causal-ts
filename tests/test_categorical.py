@@ -261,3 +261,12 @@ def test_every_state_is_reachable_when_unordered():
 def test_check_rejects_bad_models(bad):
     with pytest.raises(ValueError):
         bad(model()).check()
+
+
+def test_states_alone_match_the_full_path():
+    gen = Categorical()
+    for i in range(30):
+        p = gen.sample_params(np.random.default_rng(i))
+        states, y = gen.simulate_paths(p, 2000, np.random.default_rng(3))
+        alone, none = gen.simulate_paths(p, 2000, np.random.default_rng(3), numeric=False)
+        assert np.array_equal(states, alone) and none is None

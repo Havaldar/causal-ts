@@ -59,12 +59,14 @@ class Track:
 @dataclass(frozen=True)
 class Context:
     """What a step may need besides the series: the generator it came from (Mix draws more
-    series from it), the seed of the series, and the length the step should return (None:
-    as long as its input allows)."""
+    series from it), the seed of the series, the length the step should return (None: as long
+    as its input allows), and the base series before any step (None when not known; StateGaps
+    reads a categorical series' states from it)."""
 
     generator: Generator
     seed: Seed
     length: int | None = None
+    base: Series | None = None
 
 
 class Step(ABC):
@@ -134,8 +136,8 @@ class Augmented(Generator):
         self.steps = tuple(steps)
         self.name = f"{generator.name}+" + "+".join(s.name for s in self.steps)
         types = {c.__name__: c for s in self.steps for c in s.param_types}
-        clash = set(types) & set(generator.param_types)
-        if clash:
+        clash = {k for k in set(types) & set(generator.param_types) if types[k] is not generator.param_types[k]}
+        if clash:  # the same name for two different classes (sharing a class, e.g. Fourier, is fine)
             raise ValueError(f"param type names used by both the generator and a step: {sorted(clash)}")
         self.param_types = {**generator.param_types, **types, "AugmentedParams": AugmentedParams}
 
@@ -163,7 +165,7 @@ class Augmented(Generator):
         base = self.base.generate_from(params.base, lengths[0], seed)
         track = initial_track(self.base, params.base, base.values)
         for step, p, r, n in zip(self.steps, params.steps, noise_streams(seed, len(self.steps)), lengths[1:]):
-            track = step.apply(p, track, r, Context(self.base, seed, n))
+            track = step.apply(p, track, r, Context(self.base, seed, n, base))
         check_track(track, length, self.name)
         return AugmentedSeries(track.values, params, seed, track.observed, base)
 

@@ -3,7 +3,8 @@ frozen settings dataclass drawn per series.
 
 Sizes and thresholds are in units of the track's reference (the model's level and scale, see
 core.py), never of anything measured on the finished series, so settings mean the same at any
-length. Every step but ``Reverse`` keeps prefixes exact.
+length. Every step but ``Reverse`` keeps prefixes exact. Steps that only mark values missing are in
+missingness.py.
 
 | Step | What it does |
 |---|---|
@@ -18,7 +19,6 @@ length. Every step but ``Reverse`` keeps prefixes exact.
 | Warp | a random monotone map of the values (inverse Box-Cox, sinh-arcsinh) |
 | Stuck | stretches where the value freezes |
 | Dropout | stretches where the value drops to zero |
-| Missing | stretches marked unobserved (values kept, observed = False) |
 | LevelShift | permanent steps (or ratios) at random times |
 | Smooth | trailing moving average or first-order lag |
 """
@@ -541,11 +541,6 @@ class DropoutSettings(FaultSettings):
     value: float = 0.0
 
 
-@dataclass(frozen=True)
-class MissingSettings(FaultSettings):
-    """The values are marked unobserved (observed = False) and left as they were, not NaN."""
-
-
 class _Fault(Step):
     settings = FaultSettings
 
@@ -578,16 +573,6 @@ class Dropout(_Fault):
 
     def apply(self, p, track, rng, context):
         return track.replace(values=np.where(self.runs(p, track, rng), p.value, track.values))
-
-
-class Missing(_Fault):
-    name = "missing"
-    PRIOR = {"rate": (1e-4, 1e-2), "duration": (1.0, 50.0)}
-    param_types = (MissingSettings,)
-    settings = MissingSettings
-
-    def apply(self, p, track, rng, context):
-        return track.replace(observed=track.observed & ~self.runs(p, track, rng))
 
 
 # Level shifts
@@ -690,5 +675,7 @@ def _generator(name):
     return _GENERATORS[name]
 
 
-STEPS: dict[str, type[Step]] = {s.name: s for s in (Spikes, Flip, Clip, Quantize, Reverse, Mix, Stretch, Aggregate,
-                                                    Warp, Stuck, Dropout, Missing, LevelShift, Smooth)}
+# The steps that change values; the ones that only mark gaps are in missingness.py, and
+# ``generators.augment.STEPS`` has both.
+TRANSFORMS: dict[str, type[Step]] = {s.name: s for s in (Spikes, Flip, Clip, Quantize, Reverse, Mix, Stretch, Aggregate,
+                                                         Warp, Stuck, Dropout, LevelShift, Smooth)}

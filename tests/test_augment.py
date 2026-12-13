@@ -8,7 +8,7 @@ import pytest
 
 from generators import REGISTRY, TSI, Classical, KernelSynth
 from generators.augment import (STEPS, Aggregate, Augmented, AugmentedParams, Bound, Clip, Dropout, Flip, LevelShift,
-                                Missing, Mix, Quantize, Reverse, Smooth, Spikes, Stretch, Stuck, Warp,
+                                Missing, Mix, Quantize, RandomMissing, Reverse, Smooth, Spikes, Stretch, Stuck, Warp,
                                 running_quantile, running_reference, schema)
 from generators.augment import steps as S
 from generators.base import streams
@@ -101,7 +101,7 @@ def test_length_changing_steps_draw_enough_input():
 def test_schema_and_frame():
     sc = schema([cls() for cls in STEPS.values()])
     assert {"SpikeSettings", "ClipSettings", "Bound", "MixSettings"} <= set(sc)
-    df = Augmented(TSI(), [Missing({"rate": (0.05, 0.1)})]).generate_frame(3, 100, seed=0, freq="D")
+    df = Augmented(TSI(), [RandomMissing({"rate": (0.05, 0.1)})]).generate_frame(3, 100, seed=0, freq="D")
     assert list(df.columns) == ["unique_id", "ds", "y", "observed"] and not df["observed"].all()
 
 
@@ -214,9 +214,6 @@ def test_faults():
     drop = run(Classical(), [S.DropoutSettings(0.01, 10.0)], 3000, seed=1)
     off = drop.values != drop.base.values
     assert np.all(drop.values[off] == 0) and drop.observed.all() and off.mean() > 0.02
-    miss = run(Classical(), [S.MissingSettings(0.01, 10.0)], 3000, seed=1)
-    assert np.array_equal(miss.values, miss.base.values) and 0.02 < 1 - miss.observed.mean() < 0.3
-    assert np.isnan(miss.masked()[~miss.observed]).all()
 
 
 def test_level_shift():

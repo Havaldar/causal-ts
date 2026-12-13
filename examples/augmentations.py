@@ -1,4 +1,5 @@
-"""Before and after pictures of every augmentation step: one figure per step (three series, each
+"""Before and after pictures of every augmentation step (the missingness causes have their own,
+examples/missingness.py): one figure per step (three series, each
 with settings chosen to be visible) and an overview of all steps.
 
     python examples/augmentations.py [out_dir]     # default examples/augmentations/ (the overview is
@@ -16,6 +17,7 @@ import numpy as np
 
 from generators import REGISTRY
 from generators.augment import Augmented, AugmentedParams, Bound, STEPS
+from generators.augment import missingness as M
 from generators.augment import steps as S
 from generators.base import streams
 
@@ -55,9 +57,9 @@ CASES = {
     "dropout": [("tsi", 4, S.DropoutSettings(0.01, 10.0), "to 0, ~10 steps"),
                 ("classical", 2, S.DropoutSettings(0.02, 3.0), "to 0, ~3 steps"),
                 ("categorical", 5, S.DropoutSettings(0.005, 30.0), "to 0, ~30 steps")],
-    "missing": [("classical", 1, S.MissingSettings(0.01, 15.0), "gaps ~15 steps (shaded)"),
-                ("tsi", 6, S.MissingSettings(0.02, 5.0), "gaps ~5 steps"),
-                ("kernel_synth", 2, S.MissingSettings(0.005, 40.0), "gaps ~40 steps")],
+    "missing": [("classical", 1, M.MissingSettings(100, 15.0), "gaps ~15 steps (shaded)"),
+                ("tsi", 6, M.MissingSettings(50, 5.0, "lomax", 1.3), "gaps ~5 steps, heavy-tailed"),
+                ("kernel_synth", 2, M.MissingSettings(200, 40.0), "gaps ~40 steps")],
     "level_shift": [("classical", 3, S.LevelShiftSettings(0.008, 3.0, "add"), "add, 3 sd"),
                     ("kernel_synth", 1, S.LevelShiftSettings(0.01, 2.0, "add"), "add, 2 sd"),
                     ("tsi", 2, S.LevelShiftSettings(0.008, 0.3, "multiply"), "multiply, log size 0.3")],

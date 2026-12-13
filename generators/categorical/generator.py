@@ -573,8 +573,11 @@ class Categorical(Generator):
 
     # Simulation
 
-    def simulate_paths(self, params: CategoricalModel, length: int, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
-        """(states, numeric values) of length ``length``."""
+    def simulate_paths(self, params: CategoricalModel, length: int, rng: np.random.Generator,
+                       numeric: bool = True) -> tuple[np.ndarray, np.ndarray | None]:
+        """(states, numeric values) of length ``length``. With ``numeric=False``, (states, None):
+        the same states, and the numeric series' noise is skipped when the chain doesn't read
+        it (no feedback, no events)."""
         params.check()
         p, num, n, k = params, params.numeric, length, params.n_states
         chain_rng, drift_rng, noise_rng, jump_rng = rng.spawn(4)
@@ -609,10 +612,14 @@ class Categorical(Generator):
             if s.attraction:
                 season_attraction += shape[:, None] * np.asarray(s.attraction)[None, :]
 
-        noise = shocks.shocks(noise_rng, num.innovation, num.t_df, num.volatility, n)
-        if num.ar:
-            noise = shocks.unit_ar1(noise, num.ar)
-        jumps = num.jumps(n, jump_rng)
+        states_only = not numeric and not (p.feedback.on or p.events.on)  # the chain never reads y
+        if states_only:
+            noise, jumps = np.zeros(n), np.zeros(n)
+        else:
+            noise = shocks.shocks(noise_rng, num.innovation, num.t_df, num.volatility, n)
+            if num.ar:
+                noise = shocks.unit_ar1(noise, num.ar)
+            jumps = num.jumps(n, jump_rng)
         jump_scale = getattr(num.jumps, "scale", 0.0)
 
         level = np.array([e.level for e in num.effects])
@@ -630,6 +637,8 @@ class Categorical(Generator):
             float(p.feedback.push), float(p.feedback.mobility), attraction(p.feedback),
             float(p.events.push), float(p.events.mobility), attraction(p.events),
             level, noise_mult, rate, noise, jumps, float(jump_scale), init, u_init, u_stay, u_move)
+        if not numeric:
+            return states, None
         y = part + num.level
         for s in num.seasonals:
             y = y + s(t)
