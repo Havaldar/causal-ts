@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
-from evaluation.features import features, stationary
+from evaluation.features import features
 from evaluation.fev import load
 from evaluation.score import ATOMS, Target
 from evaluation.search import search
@@ -81,7 +81,7 @@ def current():
 
 def evaluate(t):
     gen = build(t)  # common random numbers: every candidate uses seeds (1, i), so they differ only by knobs
-    return TARGET.loss([features(stationary(gen.generate(n, (1, i)))) for i, n in enumerate(LENGTHS)]), t
+    return TARGET.loss([features(gen.generate(n, (1, i)).values) for i, n in enumerate(LENGTHS)]), t
 
 
 if __name__ == "__main__":

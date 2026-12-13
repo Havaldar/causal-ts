@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .features import features, stationary
+from .features import features
 
 QS = np.linspace(0.05, 0.95, 19)
 KEYS = ["acf1", "diff_acf1", "low_power", "high_power", "season_acf", "spec_entropy"]
@@ -63,7 +63,7 @@ class Target:
         lengths = self.lengths(n, seed=5)
         runs = []
         for s in seeds:
-            fs = [features(stationary(generator.generate(m, (s, i)))) for i, m in enumerate(lengths)]
+            fs = [features(generator.generate(m, (s, i)).values) for i, m in enumerate(lengths)]
             runs.append((self.loss(fs)[0], {k: float(np.median([f[k] for f in fs])) for k in self.keys}))
         losses = [r[0] for r in runs]
         return float(np.mean(losses)), float(np.std(losses)), runs[0][1]

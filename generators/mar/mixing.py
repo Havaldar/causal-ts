@@ -17,6 +17,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ..shocks import pick
 
 
 @dataclass(frozen=True)
@@ -57,8 +58,6 @@ TYPES = (Independent, Segments, Softmax)
 
 
 def sample(rng, pr, k: int):
-    from ..shocks import pick
-
     kind = "independent" if k == 1 else pick(rng, pr["mixing"])
     if kind == "segments":
         return Segments(float(np.exp(rng.uniform(*np.log(pr["segment_length"])))),
