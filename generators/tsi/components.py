@@ -27,26 +27,45 @@ class Flat:
         return 0.0
 
 
+# Knots are drawn in blocks of this many, so the knots up to any time are the same however
+# far a series runs.
+KNOT_BLOCK = 1024
+# Knot slopes are N(0, slope_sd^2) cut at +-SLOPE_CLIP sd, so a trend's steepest slope is known.
+SLOPE_CLIP = 4.0
+# The RBF version only adds the smoothing of knots within this many widths of t (the rest is
+# below 1e-15 of a knot's slope change times the width).
+RBF_REACH = 8.0
+
+
 @dataclass(frozen=True)
 class Spline:
-    """Continuous piecewise-linear from 0 at t = 0, with a knot at 0 and at each of ``times``:
-    slopes[0] until times[0], slopes[i] from times[i-1] to times[i], and the last slope from the
-    last knot on. One slope and no times is a straight line."""
+    """Continuous piecewise-linear from 0 at t = 0, with knots that keep coming for as long as the
+    series runs: one at t = 0, then gaps of gap_mean * U(1 - gap_spread, 1 + gap_spread) steps.
+    Each knot has an independent slope N(0, slope_sd^2) (cut at +-4 sd) that holds until the next.
 
-    times: tuple[float, ...]
-    slopes: tuple[float, ...]
+    The knots are drawn from ``seed`` in fixed blocks, so they are part of the model, not of the
+    series' length: a short series is exactly the start of a longer one."""
+
+    gap_mean: float
+    slope_sd: float
+    seed: int
+    gap_spread: float = 0.5
 
     def check(self):
         _check_knots(self)
 
+    def knots(self, t_max: float, margin: float = 0.0):
+        """(times, slopes) of every knot up to past t_max + margin, times[0] = 0."""
+        return _knots(self.gap_mean, self.gap_spread, self.seed, float(t_max) + margin, self.slope_sd)
+
     def __call__(self, t):
-        out = self.slopes[0] * t
-        for time, before, after in zip(self.times, self.slopes, self.slopes[1:]):
-            out = out + (after - before) * np.maximum(t - time, 0)
-        return out
+        t = np.asarray(t, dtype=float)
+        if t.size == 0:
+            return np.zeros_like(t)
+        return _spline(t, *self.knots(t.max()))
 
     def max_slope(self):
-        return max(abs(s) for s in self.slopes)
+        return SLOPE_CLIP * self.slope_sd
 
 
 @dataclass(frozen=True)
@@ -54,38 +73,77 @@ class RBFSpline:
     """The same spline smoothed by a Gaussian (RBF) kernel of sd ``width``, minus its value at 0.
 
     The slope eases from one knot's slope to the next over about +-2 width around each knot,
-    instead of jumping: slope(t) = sum_i slopes[i] (Phi((t - times[i-1]) / width) - Phi((t -
-    times[i]) / width)), with the knot at 0 counted as always passed. The weights are positive and
-    sum to 1, so the slope never exceeds the largest knot slope, and the integral has a closed form
-    (width * (z Phi(z) + phi(z)) per knot), so it is exact at any t and can't underflow.
-    """
+    instead of jumping: it is a weighted mix of nearby knot slopes with positive weights that sum
+    to 1, so it never exceeds the steepest. Each knot's smoothing has a closed form (width * (z
+    Phi(z) + phi(z)) in place of max(t - knot, 0)), so it is exact at any t and can't underflow."""
 
-    times: tuple[float, ...]
-    slopes: tuple[float, ...]
+    gap_mean: float
+    slope_sd: float
     width: float
+    seed: int
+    gap_spread: float = 0.5
 
     def check(self):
         _check_knots(self)
         if not self.width > 0:
             raise ValueError(f"{self}: width must be positive")
 
+    def knots(self, t_max: float, margin: float | None = None):
+        reach = RBF_REACH * self.width
+        return _knots(self.gap_mean, self.gap_spread, self.seed, float(t_max) + (reach if margin is None else margin),
+                      self.slope_sd)
+
     def __call__(self, t):
-        out = self.slopes[0] * t
-        for time, before, after in zip(self.times, self.slopes, self.slopes[1:]):
-            out = out + (after - before) * (_smooth_relu(t - time, self.width) - _smooth_relu(-time, self.width))
-        return out
+        t = np.asarray(t, dtype=float)
+        if t.size == 0:
+            return np.zeros_like(t)
+        times, slopes = self.knots(max(t.max(), 0.0))
+        w, reach = self.width, RBF_REACH * self.width
+        jumps = np.diff(slopes)  # jumps[i - 1]: the slope change at knot i >= 1
+        out = _spline(t, times, slopes)
+        # Swap max(t - knot, 0) for its smoothed version, for the knots near enough to matter.
+        lo = np.searchsorted(times, t - reach, side="left")
+        hi = np.searchsorted(times, t + reach, side="right")
+        lo = np.maximum(lo, 1)
+        for k in range(int((hi - lo).max(initial=0))):
+            idx = lo + k
+            ok = idx < hi
+            i = np.where(ok, idx, 1)
+            x = t - times[i]
+            out = out + np.where(ok, jumps[i - 1] * (_smooth_relu(x, w) - np.maximum(x, 0)), 0.0)
+        near = (times > 0) & (times <= reach)  # knots whose smoothing reaches back to t = 0
+        return out - np.sum(jumps[near[1:]] * _smooth_relu(-times[near], w))
 
     def max_slope(self):
-        return max(abs(s) for s in self.slopes)
+        return SLOPE_CLIP * self.slope_sd
 
 
 TRENDS = (Flat, Spline, RBFSpline)
 
 
 def _check_knots(trend):
-    times = np.asarray(trend.times, dtype=float)
-    if len(trend.slopes) != len(times) + 1 or (times.size and (times[0] <= 0 or np.any(np.diff(times) <= 0))):
-        raise ValueError(f"{trend}: need one more slope than times, and times positive and increasing")
+    if not (trend.gap_mean > 0 and trend.slope_sd >= 0 and 0 <= trend.gap_spread < 1):
+        raise ValueError(f"{trend}: need gap_mean > 0, slope_sd >= 0 and 0 <= gap_spread < 1")
+
+
+def _knots(gap_mean, spread, seed, t_end, slope_sd):
+    """Knot times from 0 until past t_end, and their slopes, drawn in blocks of KNOT_BLOCK."""
+    gap_rng, slope_rng = (np.random.default_rng(s) for s in np.random.SeedSequence(seed).spawn(2))
+    times, last = [np.zeros(1)], 0.0
+    while last <= t_end:
+        block = last + np.cumsum(gap_mean * gap_rng.uniform(1 - spread, 1 + spread, KNOT_BLOCK))
+        times.append(block)
+        last = float(block[-1])
+    times = np.concatenate(times)
+    z = np.concatenate([slope_rng.standard_normal(KNOT_BLOCK) for _ in range(len(times) // KNOT_BLOCK + 1)])
+    return times, slope_sd * np.clip(z[:len(times)], -SLOPE_CLIP, SLOPE_CLIP)
+
+
+def _spline(t, times, slopes):
+    """The piecewise-linear function through 0 at t = 0 with slopes[i] from times[i] on."""
+    values = np.concatenate([[0.0], np.cumsum(slopes[:-1] * np.diff(times))])
+    j = np.clip(np.searchsorted(times, t, side="right") - 1, 0, None)
+    return values[j] + slopes[j] * (t - times[j])
 
 
 def _smooth_relu(x, width):

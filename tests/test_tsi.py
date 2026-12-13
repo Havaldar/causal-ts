@@ -6,8 +6,8 @@ from generators.shocks import GARCH, StochVol
 from generators.tsi import TSI, Flat, Fourier, Irregular, RBFSpline, Spline, TSIModel
 
 T = np.arange(5000, dtype=float)
-KNOTS = ((100.0, 400.0, 1200.0), (0.02, -0.01, 0.005, -0.003))
-TRENDS = [Flat(), Spline((), (0.01,)), Spline(*KNOTS), RBFSpline((), (0.01,), 50.0), RBFSpline(*KNOTS, 60.0)]
+TRENDS = [Flat(), Spline(300.0, 0.01, 3), Spline(4.0, 0.02, 4, 0.2), RBFSpline(300.0, 0.01, 90.0, 3),
+          RBFSpline(4.0, 0.02, 1.5, 4)]
 
 
 @pytest.mark.parametrize("trend", TRENDS, ids=repr)
@@ -17,29 +17,54 @@ def test_trends_start_at_zero_and_respect_their_slope_bound(trend):
     assert np.abs(np.diff(y)).max() <= trend.max_slope() + 1e-9
 
 
-def test_one_knot_is_a_line():
-    assert np.allclose(Spline((), (0.01,))(T), 0.01 * T) and np.allclose(RBFSpline((), (0.01,), 50.0)(T), 0.01 * T)
+def test_knots_cover_the_whole_series_evenly():
+    for gap in (2.0, 37.0, 900.0):
+        times, slopes = Spline(gap, 0.01, 5).knots(100_000)
+        gaps = np.diff(times)
+        assert times[0] == 0 and times[-1] > 100_000 and len(slopes) == len(times)
+        assert gaps.min() >= 0.5 * gap - 1e-9 and gaps.max() <= 1.5 * gap + 1e-9  # never bunched up
+        assert gaps.mean() == pytest.approx(gap, rel=0.1)
 
 
-def test_spline_has_one_slope_per_segment_and_keeps_the_last():
-    d = np.diff(Spline(*KNOTS)(T))
-    assert np.allclose(d[[50, 200, 800, 1300, 4900]], [0.02, -0.01, 0.005, -0.003, -0.003])
+def test_knots_do_not_depend_on_how_far_they_are_drawn():
+    spline = Spline(3.0, 0.01, 6)
+    short, long = spline.knots(100), spline.knots(50_000)
+    assert np.array_equal(short[0], long[0][:len(short[0])]) and np.array_equal(short[1], long[1][:len(short[1])])
+
+
+def test_spline_has_its_knots_slopes():
+    spline = Spline(300.0, 0.01, 3)
+    times, slopes = spline.knots(5000)
+    d = np.diff(spline(T))
+    for j, (a, b) in enumerate(zip(times, times[1:])):
+        i = int(np.ceil(a))  # the step from i to i + 1 lies wholly between knots j and j + 1
+        if i + 1 <= min(b, 4999):
+            assert d[i] == pytest.approx(slopes[j])
+    assert np.abs(spline.knots(10**6)[1]).max() <= spline.max_slope()
+
+
+def test_slopes_do_not_grow_with_short_gaps():
+    """The slopes' spread is slope_sd whatever the gap, so frequent knots wiggle rather than steepen."""
+    for gap in (1.0, 1000.0):
+        assert Spline(gap, 0.01, 8).knots(2_000_000)[1].std() == pytest.approx(0.01, rel=0.05)
 
 
 def test_rbf_spline_is_the_smoothed_spline():
     """Away from the knots it runs parallel to the spline, with the same slopes; near them it eases."""
-    sp, rbf = Spline(*KNOTS), RBFSpline(*KNOTS, 60.0)
+    sp, rbf = Spline(300.0, 0.01, 3), RBFSpline(300.0, 0.01, 20.0, 3)
+    times, slopes = sp.knots(5000)
     gap = sp(T) - rbf(T)
-    assert np.allclose(np.diff(rbf(T))[[700, 4900]], [0.005, -0.003])
-    assert np.allclose(gap[700], gap[3000]) and np.allclose(gap[3000], gap[4999])
-    assert np.abs(np.diff(np.diff(rbf(T)))).max() < 0.03 / 60  # no kinks: the slope changes over ~width
+    mids = [int((a + b) / 2) for a, b in zip(times, times[1:]) if b < 5000 and b - a > 250]
+    assert np.allclose(gap[mids], gap[mids[0]], atol=1e-9)
+    assert np.allclose(np.diff(rbf(T))[mids], slopes[[np.searchsorted(times, m, side="right") - 1 for m in mids]])
+    assert np.abs(np.diff(np.diff(rbf(T)))).max() < 2 * sp.max_slope() / 20  # no kinks: the slope changes over ~width
 
 
-def test_rbf_spline_is_exact_far_from_its_knots():
-    """The closed form doesn't underflow when knots are far apart relative to the width."""
-    rbf = RBFSpline((1e4, 5e4), (0.01, -0.02, 0.0), 10.0)
-    y = rbf(np.array([0.0, 9e3, 3e4, 1e5]))
-    assert np.allclose(y, [0.0, 90.0, 100.0 - 0.02 * 2e4, 100.0 - 0.02 * 4e4]) and np.isfinite(y).all()
+def test_rbf_spline_is_exact_at_any_t():
+    """Each point is computed on its own, so evaluating far out or in pieces gives the same values."""
+    rbf = RBFSpline(40.0, 0.01, 15.0, 9)
+    t = np.arange(20_000, dtype=float)
+    assert np.array_equal(rbf(t)[[17, 9_999, 19_999]], rbf(np.array([17.0, 9_999.0, 19_999.0])))
 
 
 def test_fourier_is_periodic_with_zero_mean_and_its_amplitude():
@@ -62,19 +87,12 @@ def test_sampled_seasonals_have_their_amplitude_harmonics_and_period():
             assert not np.isclose(s.period, centres).any()  # but never exactly on it
 
 
-def test_knot_count_is_log_uniform_and_gaps_are_in_steps():
+def test_sampled_knot_gaps_run_from_1_to_1024_steps():
     gen = TSI()
-    counts = []
-    for i in range(3000):
-        trend = gen.sample_params(streams((7, i))[0]).trend
-        if not isinstance(trend, Flat):
-            counts.append(len(trend.slopes))
-            assert len(trend.times) == len(trend.slopes) - 1
-            gaps = np.diff((0.0, *trend.times))
-            assert gaps.size == 0 or gaps.max() <= 3 * gaps.min() + 1e-9  # U(0.5, 1.5) G: no bunching
-    counts = np.array(counts)
-    assert counts.min() == 1 and 50 < counts.max() <= 100
-    assert np.mean(counts == 1) == pytest.approx(np.log(2) / np.log(101), abs=0.03)  # ~15% straight lines
+    gaps = [m.trend.gap_mean for m in (gen.sample_params(streams((7, i))[0]) for i in range(2000))
+            if not isinstance(m.trend, Flat)]
+    assert 1 <= min(gaps) < 2 and 600 < max(gaps) <= 1024
+    assert np.mean(np.array(gaps) < 32) == pytest.approx(0.5, abs=0.05)  # 1024 / LogU(1, 1024): log-uniform
 
 
 @pytest.mark.parametrize("irregular", [Irregular(2.0), Irregular(2.0, "t", 5.0, ar=0.9),
@@ -104,10 +122,11 @@ def test_sampled_prefixes_are_exact():
 
 def test_multiplicative_is_positive_and_proportional():
     """In logs a multiplicative series is additive, so its seasonal swing scales with the level."""
-    model = TSIModel(Spline((), (0.002,)), (Fourier(12.0, (0.0,), (1.0,)),), Irregular(0.0), scale=5.0, log_amplitude=0.1)
+    trend = Spline(50.0, 0.002, 2)
+    model = TSIModel(trend, (Fourier(12.0, (0.0,), (1.0,)),), Irregular(0.0), scale=5.0, log_amplitude=0.1)
     y = TSI().generate_from(model, 2400, seed=0).values
-    t = np.arange(2400)
-    assert y.min() > 0 and np.allclose(np.log(y / 5.0), 0.1 * (0.002 * t + np.sin(2 * np.pi * t / 12)))
+    t = np.arange(2400, dtype=float)
+    assert y.min() > 0 and np.allclose(np.log(y / 5.0), 0.1 * (trend(t) + np.sin(2 * np.pi * t / 12)))
 
 
 def test_sampled_series_stay_finite_at_100k_steps():
@@ -117,17 +136,17 @@ def test_sampled_series_stay_finite_at_100k_steps():
 
 
 @pytest.mark.parametrize("model", [
-    TSIModel(Spline((5.0,), (1.0,))),
-    TSIModel(Spline((5.0, 2.0), (1.0, 0.0, 1.0))),
-    TSIModel(Spline((0.0,), (1.0, 0.0))),
-    TSIModel(RBFSpline((5.0,), (1.0, 0.0), 0.0)),
+    TSIModel(Spline(0.0, 0.01, 1)),
+    TSIModel(Spline(10.0, -0.01, 1)),
+    TSIModel(Spline(10.0, 0.01, 1, 1.0)),
+    TSIModel(RBFSpline(10.0, 0.01, 0.0, 1)),
     TSIModel(seasonals=(Fourier(0.0, (1.0,), (0.0,)),)),
     TSIModel(seasonals=(Fourier(12.0, (1.0, 2.0), (0.0,)),)),
     TSIModel(irregular=Irregular(1.0, ar=1.0)),
     TSIModel(irregular=Irregular(1.0, "t", 2.0)),
     TSIModel(scale=0.0),
-    TSIModel(Spline((100.0,), (0.0, 1.0)), log_amplitude=0.1),
-], ids=["spline_count", "spline_order", "knot_at_zero", "rbf_width", "period", "fourier_count", "ar", "t_df",
+    TSIModel(Spline(100.0, 1.0, 1), log_amplitude=0.1),
+], ids=["gap_mean", "slope_sd", "gap_spread", "rbf_width", "period", "fourier_count", "ar", "t_df",
         "scale", "log_trend"])
 def test_rejects_bad_params(model):
     with pytest.raises(ValueError):

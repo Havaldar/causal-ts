@@ -14,8 +14,8 @@ seasonal swing and noise grow with the level, without the trend having to stay p
 Unlike Nixtla's, nothing depends on the series' length (theirs stretches each trend to move a
 set amount over the whole series and sets the noise as a fraction of the realised signal's
 spread): every part is a function of the step t, so a short series is exactly the start of a
-longer one. Trend knots are drawn as gaps in steps from t = 0 (never scaled to a length), so a
-short series just sees fewer of them, and after the last knot its slope carries on.
+longer one. Trend knots are drawn as gaps in steps from t = 0 (never scaled to a length) and
+keep coming for as long as the series runs, so a short series just sees fewer of them.
 """
 
 from __future__ import annotations
@@ -35,18 +35,16 @@ LOG_TREND_MAX = 0.005
 PRIOR = {
     # All by hand (not yet fitted), following Nixtla's defaults where they don't depend on the
     # series' length.
-    # Trend: 20% flat, 40% linear spline, 40% its RBF-smoothed version. The number of knots is
-    # floor(LogU(1, 101)), 1-100 (about 15% get one knot, a straight line); the first is at
-    # t = 0 and the rest follow at gaps of G * U(0.5, 1.5) steps, G = 1024 / LogU(1, 1024) (1 to
-    # 1024 steps): spread out like a counting process with rate 1 / G, but never bunched up as
-    # Poisson (Exponential) gaps would be. Each knot's slope is
-    # independent N(0, (move / G)^2), move ~ LogU(1, 8) (in the units of the seasonal
-    # amplitudes), so a gap of typical length moves by about `move`. The RBF version eases
-    # between slopes over a Gaussian of sd U(0.2, 0.6) G.
+    # Trend: 20% flat, 40% linear spline, 40% its RBF-smoothed version. Knots start at t = 0
+    # and keep coming for as long as the series runs, at gaps of G * U(0.5, 1.5) steps with
+    # G = 1024 / LogU(1, 1024) (1 to 1024 steps): a counting process with rate 1 / G, but
+    # never bunched up as Poisson (Exponential) gaps would be. Each knot's slope is independent
+    # N(0, (move / H)^2), move ~ LogU(1, 8) (in the units of the seasonal amplitudes) over a
+    # time scale H ~ LogU(100, 2000) of its own, so short gaps make a trend wiggly, not steep.
+    # The RBF version eases between slopes over a Gaussian of sd U(0.2, 0.6) G.
     "trends": {"flat": 0.2, "spline": 0.4, "rbf": 0.4},
-    "knots": (1, 100), "gap_horizon": 1024.0, "gap_rate": (1.0, 1024.0), "gap_spread": (0.5, 1.5),
-    "movement": (1.0, 8.0),
-    "rbf_width": (0.2, 0.6),
+    "gap_horizon": 1024.0, "gap_rate": (1.0, 1024.0), "gap_spread": 0.5,
+    "movement": (1.0, 8.0), "slope_scale": (100.0, 2000.0), "rbf_width": (0.2, 0.6),
     # Seasonality: 0-3 random Fourier shapes. Each period is one of Nixtla's pool (calendar
     # periods and some that aren't whole numbers) or a US trading day's count of 1/5/10/30-min
     # and hourly bars (390 minutes: 390, 78, 39, 13, 6.5) as a centre, times a log-normal jitter of sd
@@ -103,7 +101,7 @@ class TSIModel:
     def __repr__(self):
         trend = {Flat: "flat", Spline: "spline", RBFSpline: "rbf"}[type(self.trend)]
         if not isinstance(self.trend, Flat):
-            trend += f" {len(self.trend.slopes)}k"
+            trend += f" gap {self.trend.gap_mean:.3g}"
         season = ", ".join(f"{s.period:.4g}" for s in self.seasonals) or "none"
         irr = self.irregular
         noise = irr.innovation + ("" if isinstance(irr.volatility, shocks.Constant) else f" {type(irr.volatility).__name__}")
@@ -139,15 +137,12 @@ class TSI(Generator):
         kind = shocks.pick(rng, pr["trends"])
         if kind == "flat":
             return Flat()
-        lo, hi = pr["knots"]
-        n = min(int(np.exp(rng.uniform(np.log(lo), np.log(hi + 1)))), hi)  # floor(LogU(lo, hi + 1))
         gap_mean = pr["gap_horizon"] / _log_uniform(rng, pr["gap_rate"])  # mean steps between knots
-        move = _log_uniform(rng, pr["movement"])
-        times = tuple(float(x) for x in np.cumsum(gap_mean * rng.uniform(*pr["gap_spread"], n - 1)))
-        slopes = tuple(float(x) for x in rng.normal(0.0, move / gap_mean, n))
+        slope_sd = _log_uniform(rng, pr["movement"]) / _log_uniform(rng, pr["slope_scale"])
+        seed = int(rng.integers(2**63))
         if kind == "rbf":
-            return RBFSpline(times, slopes, float(rng.uniform(*pr["rbf_width"]) * gap_mean))
-        return Spline(times, slopes)
+            return RBFSpline(gap_mean, slope_sd, float(rng.uniform(*pr["rbf_width"]) * gap_mean), seed, pr["gap_spread"])
+        return Spline(gap_mean, slope_sd, seed, pr["gap_spread"])
 
     def _seasonal(self, rng):
         pr = self.prior
