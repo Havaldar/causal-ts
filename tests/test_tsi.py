@@ -70,6 +70,8 @@ def test_knot_count_is_log_uniform_and_gaps_are_in_steps():
         if not isinstance(trend, Flat):
             counts.append(len(trend.slopes))
             assert len(trend.times) == len(trend.slopes) - 1
+            gaps = np.diff((0.0, *trend.times))
+            assert gaps.size == 0 or gaps.max() <= 3 * gaps.min() + 1e-9  # U(0.5, 1.5) G: no bunching
     counts = np.array(counts)
     assert counts.min() == 1 and 50 < counts.max() <= 100
     assert np.mean(counts == 1) == pytest.approx(np.log(2) / np.log(101), abs=0.03)  # ~15% straight lines

@@ -37,22 +37,26 @@ PRIOR = {
     # series' length.
     # Trend: 20% flat, 40% linear spline, 40% its RBF-smoothed version. The number of knots is
     # floor(LogU(1, 101)), 1-100 (about 15% get one knot, a straight line); the first is at
-    # t = 0 and the rest come from a counting (Poisson) process in steps: Exponential gaps with
-    # mean G = 1024 / LogU(1, 1024), so G runs from 1 to 1024 steps. Each knot's slope is
+    # t = 0 and the rest follow at gaps of G * U(0.5, 1.5) steps, G = 1024 / LogU(1, 1024) (1 to
+    # 1024 steps): spread out like a counting process with rate 1 / G, but never bunched up as
+    # Poisson (Exponential) gaps would be. Each knot's slope is
     # independent N(0, (move / G)^2), move ~ LogU(1, 8) (in the units of the seasonal
     # amplitudes), so a gap of typical length moves by about `move`. The RBF version eases
     # between slopes over a Gaussian of sd U(0.2, 0.6) G.
     "trends": {"flat": 0.2, "spline": 0.4, "rbf": 0.4},
-    "knots": (1, 100), "gap_horizon": 1024.0, "gap_rate": (1.0, 1024.0), "movement": (1.0, 8.0),
+    "knots": (1, 100), "gap_horizon": 1024.0, "gap_rate": (1.0, 1024.0), "gap_spread": (0.5, 1.5),
+    "movement": (1.0, 8.0),
     "rbf_width": (0.2, 0.6),
     # Seasonality: 0-3 random Fourier shapes. Each period is one of Nixtla's pool (calendar
-    # periods and some that aren't whole numbers) as a centre, times a log-normal jitter of sd
+    # periods and some that aren't whole numbers) or a US trading day's count of 1/5/10/30-min
+    # and hourly bars (390 minutes: 390, 78, 39, 13, 6.5) as a centre, times a log-normal jitter of sd
     # 0.1 (about +-10%), so periods are near-calendar but never exact. Each has
     # K = min(10, floor(period / 2)) harmonics with coefficients N(0, k^-decay), decay ~ U(1, 3)
     # (smooth to spiky), rescaled to an amplitude LogU(0.2, 3): the same spread as a sine of
     # that amplitude.
     "seasonals": (0, 3),
-    "periods": (5.5, 7.0, 11.3, 12.0, 19.7, 24.0, 29.53, 48.0, 96.0, 168.0, 336.0, 365.25),
+    "periods": (5.5, 7.0, 11.3, 12.0, 19.7, 24.0, 29.53, 48.0, 96.0, 168.0, 336.0, 365.25,
+                390.0, 78.0, 39.0, 13.0, 6.5),
     "period_jitter": 0.1,
     "max_harmonics": 10, "harmonic_decay": (1.0, 3.0), "amplitude": (0.2, 3.0),
     # Irregular: sd LogU(0.1, 3), from signal-dominated to noise-dominated; innovations normal,
@@ -139,7 +143,7 @@ class TSI(Generator):
         n = min(int(np.exp(rng.uniform(np.log(lo), np.log(hi + 1)))), hi)  # floor(LogU(lo, hi + 1))
         gap_mean = pr["gap_horizon"] / _log_uniform(rng, pr["gap_rate"])  # mean steps between knots
         move = _log_uniform(rng, pr["movement"])
-        times = tuple(float(x) for x in np.cumsum(rng.exponential(gap_mean, n - 1)))
+        times = tuple(float(x) for x in np.cumsum(gap_mean * rng.uniform(*pr["gap_spread"], n - 1)))
         slopes = tuple(float(x) for x in rng.normal(0.0, move / gap_mean, n))
         if kind == "rbf":
             return RBFSpline(times, slopes, float(rng.uniform(*pr["rbf_width"]) * gap_mean))
