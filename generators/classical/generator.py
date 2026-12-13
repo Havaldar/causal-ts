@@ -235,6 +235,11 @@ class Classical(Generator):
         return Component(weight, float(rng.normal(0, pr["intercept_scale"])),
                          float(np.exp(rng.uniform(*np.log(pr["noise_scale"])))), tuple(float(a) for a in ar))
 
+    def reference(self, params: ClassicalModel, length: int):
+        """The stationary mean and sd (ClassicalModel.moments)."""
+        mean, var = params.moments()
+        return np.full(length, float(mean)), np.full(length, float(np.sqrt(var)))
+
     def simulate(self, params: ClassicalModel, length: int, rng: np.random.Generator) -> np.ndarray:
         check(params)
         w, c, sigma, coefs = stack(params.components)

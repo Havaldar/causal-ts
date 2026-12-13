@@ -635,6 +635,19 @@ class Categorical(Generator):
             y = y + s(t)
         return states, num.scale * y
 
+    def reference(self, params: CategoricalModel, length: int):
+        """Constant: the states' levels averaged with weights in proportion to their mean dwells
+        (a rough occupancy), and the sd of that mix plus seasonality and noise."""
+        num = params.numeric
+        w = np.asarray(params.dwell.means, float)
+        w = w / w.sum()
+        level = np.array([e.level for e in num.effects])
+        noise = np.array([e.noise for e in num.effects])
+        centre = w @ level
+        var = w @ (level - centre) ** 2 + (w @ noise ** 2) * (1 + num.jumps.moments()[1])
+        var += sum(s.amplitude ** 2 / 2 for s in num.seasonals)
+        return np.full(length, num.scale * (num.level + centre)), np.full(length, num.scale * float(np.sqrt(var)))
+
     def simulate(self, params: CategoricalModel, length: int, rng: np.random.Generator) -> np.ndarray:
         return self.simulate_paths(params, length, rng)[1]
 

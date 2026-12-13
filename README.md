@@ -77,6 +77,58 @@ shuffled), the moves (`Ordinal(up, down, pull, home)` or `Nominal(costs)`), the 
 and jumps as in TSI). Feedback and events act one step later, so y_{t-1}, J_{t-1} -> s_t -> y_t is
 a causal loop with known coefficients. Schemas are in `schemas.py`; pass `schemas=` to use your own.
 
+## Augmentations (`generators/augment/`)
+
+Steps that transform a finished series, applicable to any generator. Which generator gets which
+steps, in what order and how often is left open: there is no routing or default list yet.
+
+```python
+from generators import TSI
+from generators.augment import Augmented, Clip, Quantize, Missing
+
+gen = Augmented(TSI(), [Clip(), Quantize(), Missing()])   # applies the steps in order; still a Generator
+s = gen.generate(512, seed=7)
+s.values, s.observed          # values, and False where missing (values stay finite, never NaN)
+s.base                        # the series before the steps: exactly TSI().generate(n, 7), e.g. with states
+s.params.steps                # each step's settings for this series, e.g. ClipSettings(lower=Bound(...))
+```
+
+A step (`core.Step`) works like a generator: `sample_params(rng)` draws this series' settings (a
+frozen dataclass with `check()`, round-tripping through `params_to_dict`), and
+`apply(settings, track, rng, context)` transforms a `Track`: the values, the observed mask, and
+a reference (level and scale per step) that sizes and thresholds are measured in. The reference
+starts as the generator's own (`Generator.reference(params, length)`: the model's level and
+spread, worked out from its params; the trend for TSI, the stationary mean and sd for
+Classical) and each step carries it along, so nothing is ever measured on the finished series
+and settings mean the same at any length. A generator with no reference falls back to causal
+running statistics. Base params and path come from the seed's usual streams, each step's settings
+and noise from streams of their own, so the base series is unchanged and adding a step at the
+end leaves the others as they were. Priors are by hand; pass `prior=` to a step to override them.
+
+| Step | What it does | Prior (by hand) |
+|---|---|---|
+| `Spikes` | one-step outliers, scale_t * size * sign * Laplace | rate LogU(0.001, 0.02), size LogU(3, 10) sd, up U(0.25, 0.75) |
+| `Flip` | mirror around the model's level (or y -> -y) | around the level |
+| `Clip` | floor and / or ceiling, hard or soft (saturating over softness * scale); threshold at level + k sd, a causal running quantile, or a fixed value (a floor at 0 gives exact zeros) | floor 40%, ceiling 30%, both 30%; k U(-2, 0.5) / U(-0.5, 2), quantile U(0.02, 0.4) / U(0.6, 0.98) over LogU(32, 512) steps, or 0; 30% soft |
+| `Quantize` | round to a grid of step * scale(0), plainly or at random (up with probability equal to the remainder) | step LogU(0.005, 1) sd, 50% random |
+| `Reverse` | time reversal | |
+| `Mix` | TSMixup: a Dirichlet-weighted blend with 1-2 more series, each scaled by its reference | 2 series 70%, 3 30%; Dirichlet(1.5); same generator |
+| `Stretch` | resample by a factor (linear interpolation) | LogU(0.25, 4) |
+| `Aggregate` | sums or means of blocks | block LogU(2, 24), sum or mean |
+| `Warp` | monotone map of (y - level(0)) / scale(0): inverse Box-Cox (positive, skewed) or sinh-arcsinh (skew, tails) | 60% Box-Cox (40% of them exp), 40% sinh-arcsinh |
+| `Stuck` | runs frozen at the last value | rate LogU(1e-4, 5e-3), mean run LogU(3, 100) |
+| `Dropout` | runs at 0 (still observed) | rate LogU(1e-4, 5e-3), mean run LogU(1, 30) |
+| `Missing` | runs marked unobserved | rate LogU(1e-4, 1e-2), mean run LogU(1, 50) |
+| `LevelShift` | permanent breaks, additive (size * scale_t) or multiplicative | rate LogU(2e-4, 5e-3); 70% add LogU(0.5, 5) sd, 30% log ratio LogU(0.05, 0.7) |
+| `Smooth` | trailing moving average or first-order lag | window LogU(2, 12) or half-life LogU(0.5, 10) |
+
+Every step but `Reverse` keeps prefixes exact when the generator does (Classical, TSI,
+Categorical): the first n values of an augmented long series are the augmented series of length
+n (tested). `Reverse` can't, and also turns causes into effects, so it suits neither
+prefix-based training nor the categorical generator's linked series. `Stretch` and `Aggregate`
+change the number of steps, so the base series is generated as long as they need.
+`examples/augmentations.py` draws each step before and after (`examples/augmentations.png`).
+
 ## Evaluation (`evaluation/`)
 
 Two real corpora, each scored by the distance between real and synthetic feature distributions

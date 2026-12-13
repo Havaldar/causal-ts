@@ -162,6 +162,20 @@ class TSI(Generator):
         norm = _log_uniform(rng, pr["amplitude"]) / np.sqrt(np.sum(cos ** 2) + np.sum(sin ** 2))
         return Fourier(period, tuple(float(x) for x in cos * norm), tuple(float(x) for x in sin * norm))
 
+    def reference(self, params: TSIModel, length: int):
+        """Level: the trend (scale * (level + T(t)), or its exp when multiplicative). Scale: the
+        sd of seasonality plus noise around it (jumps included), sd(S + I) = sqrt(sum amplitude^2 / 2
+        + sd^2 (1 + jump variance)); when multiplicative, the log-normal sd of
+        exp(log_amplitude (S + I)) times the trend's level."""
+        trend = params.trend(np.arange(length, dtype=float))
+        irr = params.irregular
+        sd = np.sqrt(sum(s.amplitude ** 2 / 2 for s in params.seasonals) + irr.sd ** 2 * (1 + irr.jumps.moments()[1]))
+        if params.multiplicative:
+            level = params.scale * np.exp(params.log_amplitude * trend)
+            v = (params.log_amplitude * sd) ** 2
+            return level, level * float(np.sqrt(np.expm1(v) * np.exp(v)))
+        return params.scale * (params.level + trend), np.full(length, params.scale * sd)
+
     def simulate(self, params: TSIModel, length: int, rng: np.random.Generator) -> np.ndarray:
         params.check()
         t = np.arange(length, dtype=float)

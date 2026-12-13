@@ -155,3 +155,7 @@ class KernelSynth(Generator):
 
     def simulate(self, params: Kernel, length: int, rng: np.random.Generator) -> np.ndarray:
         return sample_gp(params, length, rng)
+
+    def reference(self, params: Kernel, length: int):
+        """Zero mean and the kernel's sd, k(0) ** 0.5 (1 for sampled kernels)."""
+        return np.zeros(length), np.full(length, float(np.sqrt(params(np.zeros(1))[0])))

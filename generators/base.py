@@ -15,6 +15,8 @@ A subclass implements:
   - ``sample_params(rng)``: a random model, independent of length;
   - ``simulate(params, length, rng)``: a finite float array of exactly ``length``;
   - ``param_types``: the dataclasses params are built from, for (de)serialisation and ``param_schema``.
+and may implement ``reference(params, length)``: the model's own level and spread per step, which
+augmentations (generators/augment) use in place of anything measured on the finished series.
 """
 
 from __future__ import annotations
@@ -55,6 +57,13 @@ class Generator(ABC):
     @abstractmethod
     def simulate(self, params: Any, length: int, rng: np.random.Generator) -> np.ndarray:
         """``length`` values of the series ``params`` describes, drawing noise from ``rng``."""
+
+    def reference(self, params: Any, length: int) -> tuple[np.ndarray, np.ndarray] | None:
+        """(level, scale) per step: where the model centres the series and its typical spread
+        around that centre, worked out from ``params`` alone (no noise), so step t's values don't
+        depend on ``length``. None when the generator can't say; augmentations then fall back to
+        causal running statistics of the series."""
+        return None
 
     def generate(self, length: int, seed: Seed) -> Series:
         return self.generate_from(self.sample_params(streams(seed)[0]), length, seed)
