@@ -532,7 +532,7 @@ class Categorical(Generator):
         """(states, numeric values) of length ``length``; with ``numeric=False``, (states, None).
         Runs the batch kernel (table.py) on a table of one row."""
         params.check()
-        values, states = T.simulate(T.CategoricalTable.from_rows([params]), [length], [rand.key(rng)])
+        values, states = T.simulate(T.CategoricalTable.from_rows([params]), [length], [rand.key(rng)], numeric)
         return states, (values if numeric else None)
 
     def reference(self, params: CategoricalModel, length: int):

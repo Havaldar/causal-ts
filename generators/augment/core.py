@@ -18,7 +18,14 @@ to causal running statistics (``running_reference``).
 Settings never depend on the series' length, and random draws are made per step from streams of
 their own, so a step keeps prefixes exact (the first n values of a long augmented series are the
 augmented series of length n) when the series it is given does. Steps that can't say so with
-``prefix_exact = False`` (time reversal).
+``prefix_exact = False`` (time reversal). A step's noise is a ``Noise``: a key for compiled
+streams of uniforms (``generators/rand.py``), so making one per series and step costs nothing.
+
+Batches (``generators/batch.py``) run each step over all their rows at once:
+``sample_rows(n, rng)`` and ``apply_rows(settings, tracks, noises, contexts)``. By default these
+loop over the rows; a step whose rows are faster done together (StateGaps runs all its chains in
+one compiled loop) overrides ``apply_rows``, and its ``apply`` is then ``apply_rows`` on one row,
+so each step still has one implementation.
 
 ``Augmented(generator, steps)`` applies a list of steps in order to every series of a generator,
 and is itself a ``Generator``. How to choose, branch or weigh steps per generator is left out on
@@ -28,16 +35,19 @@ purpose.
 from __future__ import annotations
 
 import dataclasses
+import math
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
-from numba import njit
+from numba import njit, prange
 
 from .. import params as P
+from .. import rand
 from ..base import Generator, Seed, Series
+from ..table import offsets
 
 
 @dataclass
@@ -91,11 +101,22 @@ class Step(ABC):
     @abstractmethod
     def apply(self, params: Any, track: Track, rng: np.random.Generator, context: Context) -> Track:
         """The track after this step. Draw from ``rng`` in a way that keeps step t's draws the
-        same whatever the length (one draw per step, a stream per kind of draw)."""
+        same whatever the length (``rng`` is a ``Noise``: one call per kind of draw, each from a
+        stream of its own, with one draw per time step or per event)."""
 
     def input_length(self, params: Any, n: int) -> int:
         """Steps this step needs as input to return n."""
         return n
+
+    def sample_rows(self, n: int, rng: np.random.Generator) -> list:
+        """The settings of n rows (a batch's), drawn one after another from ``rng``."""
+        return [self.sample_params(rng) for _ in range(n)]
+
+    def apply_rows(self, settings: Sequence[Any], tracks: Sequence[Track], noises: Sequence["Noise"],
+                   contexts: Sequence[Context]) -> list[Track]:
+        """``apply`` on many rows (a batch's). Steps whose rows are faster done together
+        override this."""
+        return [self.apply(p, t, r, c) for p, t, r, c in zip(settings, tracks, noises, contexts)]
 
     def __repr__(self):
         return f"{type(self).__name__}()"
@@ -205,26 +226,62 @@ def check_track(track: Track, length: int, name: str) -> None:
         raise ValueError(f"{name} broke the contract: shape {track.values.shape}, expected ({length},), all finite")
 
 
-def noise_streams(seed: Seed, n: int) -> list[np.random.Generator]:
-    """One noise stream per step: the third child of the seed (generators use the first two),
-    split per step, so step i's stream doesn't depend on how many steps there are. Each is made
-    when a step first draws from it (half the steps never do)."""
-    return [_LazyGenerator(seed, (2, i)) for i in range(n)]
+def noise_streams(seed: Seed, n: int) -> list["Noise"]:
+    """One noise stream per step, from the third child of the seed (generators use the first
+    two), split per step, so step i's noise doesn't depend on how many steps there are."""
+    key = np.random.SeedSequence(seed, spawn_key=(2,)).generate_state(1, np.uint64)[0]
+    return [Noise(rand.child(key, i)) for i in range(n)]
 
 
-class _LazyGenerator:
-    """default_rng(SeedSequence(seed).spawn(...) child ``spawn_key``), built on first use:
-    SeedSequence(seed, spawn_key=(2, i)) is exactly SeedSequence(seed).spawn(3)[2].spawn(n)[i]."""
+class Noise:
+    """A step's noise for one series: a 64-bit key for compiled streams of uniforms (rand.py).
+    Each call to ``random(n)`` gives the first n uniforms of a stream of its own (the i-th call
+    from the i-th stream), so a step that draws once per kind of draw, one uniform per time
+    step, keeps prefixes exact. ``spawn(k)`` gives k independent children (a noise per window,
+    per cause)."""
 
-    __slots__ = ("_seed", "_key", "_rng")
+    __slots__ = ("key", "_calls")
+    SPAWN = 1 << 32  # children's salts, far from the streams' own
 
-    def __init__(self, seed, key):
-        self._seed, self._key, self._rng = seed, key, None
+    def __init__(self, key):
+        self.key, self._calls = np.uint64(key), 0
 
-    def __getattr__(self, name):
-        if self._rng is None:
-            self._rng = np.random.default_rng(np.random.SeedSequence(self._seed, spawn_key=self._key))
-        return getattr(self._rng, name)
+    def random(self, n: int | None = None):
+        u = rand.uniforms(self.key, self._calls, 1 if n is None else int(n))
+        self._calls += 1
+        return float(u[0]) if n is None else u
+
+    def events(self, n: int, rate: float) -> tuple[np.ndarray, np.ndarray]:
+        """The steps (of n) where an event happens, each step with probability ``rate``, and a
+        fresh uniform per event to size it. Drawn by skipping ahead (the gap to the next event
+        is geometric), so it costs a draw per event rather than per step, and the events of the
+        first n steps don't depend on n."""
+        hits, u = _events(self.key, self._calls, int(n), float(rate))
+        self._calls += 1
+        return hits, u
+
+    def child(self, i: int) -> "Noise":
+        return Noise(rand.child(self.key, self.SPAWN + i))
+
+    def spawn(self, k: int) -> list["Noise"]:
+        return [self.child(i) for i in range(k)]
+
+
+@njit(cache=True)
+def _events(key, salt, n, rate):
+    st = rand.stream(key, salt)
+    hits, sizes, k, t = np.empty(16, np.int64), np.empty(16), 0, -1
+    log_stay = math.log1p(-rate) if rate < 1 else -np.inf
+    while rate > 0:
+        gap = math.log(1.0 - rand.uniform(st)) / log_stay  # failures before the next event
+        if t + 1 + gap >= n:
+            break
+        t += 1 + int(gap)
+        if k == hits.size:
+            hits, sizes = np.concatenate((hits, hits)), np.concatenate((sizes, sizes))
+        hits[k], sizes[k] = t, rand.uniform(st)
+        k += 1
+    return hits[:k], sizes[:k]
 
 
 def _children(key: int, n: int) -> list[np.random.Generator]:
@@ -252,13 +309,33 @@ def running_quantile(x, q, window, min_count):
     each step; NaN until ``min_count`` values have been seen. Causal. Windows up to 1024 keep a
     sorted copy of the window (O(n window) but fast); longer ones rank all values once and count
     those in the window with a Fenwick tree (O(n log n) whatever the window)."""
-    x = np.ascontiguousarray(x, dtype=float)
-    if window <= 1024:
-        return _running_quantile_sorted(x, float(q), int(window), int(min_count))
-    order = np.argsort(x, kind="stable")
-    rank = np.empty(x.size, np.int64)
-    rank[order] = np.arange(x.size)
-    return _running_quantile(x, order, rank, float(q), int(window), int(min_count))
+    return running_quantiles([x], [q], [window], [min_count])[0]
+
+
+def running_quantiles(xs, qs, windows, min_counts) -> list[np.ndarray]:
+    """``running_quantile`` of many series at once (each with its own q, window and min_count),
+    in one parallel compiled loop."""
+    xs = [np.asarray(x, dtype=float) for x in xs]
+    if not xs:
+        return []
+    starts = offsets([len(x) for x in xs])
+    flat, out = np.concatenate(xs), np.empty(starts[-1])
+    _running_quantiles(flat, starts, np.asarray(qs, float), np.asarray(windows, np.int64),
+                       np.asarray(min_counts, np.int64), out)
+    return [out[a:b] for a, b in zip(starts[:-1], starts[1:])]
+
+
+@njit(parallel=True, cache=True)
+def _running_quantiles(x, starts, q, window, min_count, out):
+    for i in prange(q.size):
+        a, b = starts[i], starts[i + 1]
+        if window[i] <= 1024:
+            out[a:b] = _running_quantile_sorted(x[a:b], q[i], window[i], min_count[i])
+        else:
+            order = np.argsort(x[a:b], kind="mergesort")
+            rank = np.empty(b - a, np.int64)
+            rank[order] = np.arange(b - a)
+            out[a:b] = _running_quantile(x[a:b], order, rank, q[i], window[i], min_count[i])
 
 
 @njit(cache=True)

@@ -34,8 +34,10 @@ from typing import Any
 import numpy as np
 from numba import njit
 
-from .. import shocks
+from .. import rand, shocks
+from ..categorical import table as T
 from ..categorical.generator import LAWS, Categorical, CategoricalModel, CategoricalSeries, Dwell, _hazard
+from ..table import offsets, pick
 from .core import Context, Step, Track, log_uniform
 from .steps import _check
 
@@ -67,7 +69,9 @@ class RandomMissing(Step):
     def apply(self, p, track, rng, context):
         if p.rate <= 0:
             return track
-        return track.replace(observed=track.observed & (rng.random(len(track)) >= p.rate))
+        observed = track.observed.copy()
+        observed[rng.events(len(track), p.rate)[0]] = False
+        return track.replace(observed=observed)
 
 
 # Stretches: a two-state chain
@@ -291,22 +295,59 @@ class StateGaps(Step):
         seed = int(rng.integers(2**63))
         return StateGapSettings(rule, count, prob, self.chains.sample_params(rng), seed, own)
 
+    def sample_rows(self, n, rng):
+        """As sample_params for n rows, with all the chains drawn at once (the categorical
+        generator's table)."""
+        pr = self.prior
+        rules = tuple(pr["rules"])
+        rule, count = pick(rng, pr["rules"], n), np.where(rng.random(n) < pr["two_states"], 2, 1)
+        prob = np.where(rng.random(n) < pr["always"], 1.0, rng.uniform(*pr["prob"], n))
+        own, seed = rng.random(n) < pr["own_prob"], rng.integers(2**63, size=n)
+        chains = self.chains.sample_table(n, rng)
+        return [StateGapSettings(rules[rule[i]], int(count[i]), float(prob[i]), chains.row(i), int(seed[i]), bool(own[i]))
+                for i in range(n)]
+
     def states(self, p: StateGapSettings, n: int, context: Context) -> tuple[np.ndarray, CategoricalModel]:
-        base = getattr(context, "base", None)
-        if p.own and isinstance(base, CategoricalSeries) and len(base.states) == n:
-            return base.states, base.params
+        own = self._own(p, n, context)
+        if own is not None:
+            return own
         states, _ = self.chains.simulate_paths(p.chain, n, np.random.default_rng(p.seed), numeric=False)
         return states, p.chain
 
+    @staticmethod
+    def _own(p: StateGapSettings, n: int, context: Context):
+        """The series' own (states, model), when the settings ask for them and it has them."""
+        base = getattr(context, "base", None)
+        if p.own and isinstance(base, CategoricalSeries) and len(base.states) == n:
+            return base.states, base.params
+        return None
+
     def apply(self, p, track, rng, context):
-        n = len(track)
-        if not n:
-            return track
-        states, model = self.states(p, n, context)
-        gaps = np.isin(states, gap_states(model, p.rule, p.count))
-        if p.prob < 1:
-            gaps &= rng.random(n) < p.prob
-        return track.replace(observed=track.observed & ~gaps)
+        return self.apply_rows([p], [track], [rng], [context])[0]
+
+    def apply_rows(self, settings, tracks, noises, contexts):
+        """Every row's chain in one compiled loop (the categorical generator's batch kernel, the
+        same as ``states`` runs one at a time), then each row's gaps."""
+        found = [self._own(p, len(t), c) for p, t, c in zip(settings, tracks, contexts)]
+        need = [i for i, f in enumerate(found) if f is None and len(tracks[i])]
+        if need:
+            lengths = [len(tracks[i]) for i in need]
+            keys = [rand.key(np.random.default_rng(settings[i].seed)) for i in need]
+            _, states = T.simulate(T.CategoricalTable.from_rows([settings[i].chain for i in need]), lengths, keys,
+                                   numeric=False)
+            for i, a, b in zip(need, offsets(lengths)[:-1], offsets(lengths)[1:]):
+                found[i] = states[a:b], settings[i].chain
+        out = []
+        for p, track, rng, f in zip(settings, tracks, noises, found):
+            n = len(track)
+            if not n:
+                out.append(track)
+                continue
+            gaps = np.isin(f[0], gap_states(f[1], p.rule, p.count))
+            if p.prob < 1:
+                gaps &= rng.random(n) < p.prob
+            out.append(track.replace(observed=track.observed & ~gaps))
+        return out
 
 
 # Gaps driven by the value
@@ -449,8 +490,9 @@ MECHANISMS: tuple[type[Step], ...] = (ValueGaps, StateGaps, ScheduledGaps, Missi
 
 @dataclass(frozen=True)
 class MissingnessSettings:
-    """The settings of each cause that is on for this series, in the order they apply
-    (value-driven first, so it sees the values before a reporting step averages them)."""
+    """The settings of each cause that is on for this series. They apply in the order of
+    ``MECHANISMS`` (value-driven first, so it sees the values before a reporting step averages
+    them), whatever their order here."""
 
     parts: tuple[Any, ...] = field(default=())
 
@@ -477,26 +519,45 @@ class Missingness(Step):
         if unknown:
             raise ValueError(f"missingness: unknown causes {sorted(unknown)}")
         self.parts = tuple(m(self.prior[m.name]) for m in MECHANISMS)
-        self._by_type = {s.param_types[0]: (i, s) for i, s in enumerate(self.parts)}
 
     def sample_params(self, rng):
         on = rng.random(len(self.parts))  # one draw per cause, whichever are on
-        children = _children(int(rng.integers(2**63)), len(self.parts))
-        return MissingnessSettings(tuple(s.sample_params(r) for s, u, r in zip(self.parts, on, children)
+        key = int(rng.integers(2**63))
+        return MissingnessSettings(tuple(s.sample_params(_child(key, i)) for i, (s, u) in enumerate(zip(self.parts, on))
                                          if u < self.prior["on"].get(s.name, 0.0)))
 
+    def sample_rows(self, n, rng):
+        """Which causes are on for each row, then each cause's settings for all its rows at once
+        (from a stream per cause)."""
+        on = rng.random((n, len(self.parts))) < np.array([self.prior["on"].get(s.name, 0.0) for s in self.parts])
+        parts = [[] for _ in range(n)]
+        for i, (step, child) in enumerate(zip(self.parts, rng.spawn(len(self.parts)))):
+            rows = np.flatnonzero(on[:, i])
+            for r, p in zip(rows, step.sample_rows(len(rows), child)):
+                parts[r].append(p)
+        return [MissingnessSettings(tuple(p)) for p in parts]
+
     def apply(self, p, track, rng, context):
-        if not p.parts:
-            return track
-        noise = _children(int(rng.integers(2**63)), len(self.parts))
-        for settings in p.parts:
-            i, step = self._by_type[type(settings)]
-            track = step.apply(settings, track, noise[i], context)
-        return track
+        return self.apply_rows([p], [track], [rng], [context])[0]
+
+    def apply_rows(self, settings, tracks, noises, contexts):
+        """Cause by cause, in the order of MECHANISMS, each over the rows that have it on (so a
+        cause whose rows are faster done together, StateGaps, gets them all at once)."""
+        tracks = list(tracks)
+        for i, step in enumerate(self.parts):
+            rows = [(r, part) for r, p in enumerate(settings) for part in p.parts if isinstance(part, step.param_types[0])]
+            if not rows:
+                continue
+            done = step.apply_rows([part for _, part in rows], [tracks[r] for r, _ in rows],
+                                   [noises[r].child(i) for r, _ in rows], [contexts[r] for r, _ in rows])
+            for (r, _), track in zip(rows, done):
+                tracks[r] = track
+        return tracks
 
 
-def _children(key: int, n: int) -> list[np.random.Generator]:
-    return [np.random.default_rng(s) for s in np.random.SeedSequence(key).spawn(n)]
+def _child(key: int, i: int) -> np.random.Generator:
+    """The i-th child of SeedSequence(key), made alone: SeedSequence(key).spawn(n)[i]."""
+    return np.random.default_rng(np.random.SeedSequence(key, spawn_key=(i,)))
 
 
 MISSINGNESS: dict[str, type[Step]] = {s.name: s for s in (RandomMissing, Missing, ScheduledGaps, StateGaps, ValueGaps,

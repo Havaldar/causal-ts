@@ -135,6 +135,22 @@ def innovation(st, kind, df):
     return normal(st)
 
 
+@njit(cache=True)
+def uniforms(key, salt, n):
+    """The first n uniforms of stream(key, salt), as an array."""
+    st = stream(key, salt)
+    out = np.empty(n)
+    for t in range(n):
+        out[t] = uniform(st)
+    return out
+
+
+@njit(cache=True)
+def child(key, salt):
+    """A new key, independent of ``key`` and of its other children: for a stream of streams."""
+    return stream(key, salt)[0]
+
+
 def keys(seed, n: int) -> np.ndarray:
     """n stream keys from a seed (an int or a tuple of ints); key i is the same for any n >= i + 1."""
     return np.random.SeedSequence(seed).generate_state(n, np.uint64) if n else np.zeros(0, np.uint64)

@@ -14,8 +14,9 @@ How a batch is made:
   2. Each generator draws all its models at once (``sample_table``: params as arrays) and
      simulates them all at once (``simulate_table``: one compiled loop over the rows, in
      parallel threads). Generators without a batched form go one series at a time.
-  3. Augmentation steps, where a source has them, run one row at a time on the finished series,
-     as ``Augmented`` runs them.
+  3. Augmentation steps, where a source has them, run on the finished series step by step,
+     each step over all the rows (``Step.sample_rows`` and ``Step.apply_rows``), with noise from
+     compiled streams keyed by the row.
   4. The rows are shuffled (each generator writes its rows straight to their shuffled places),
      so generators are mixed within the batch.
 
@@ -34,7 +35,8 @@ from typing import Any
 import numba
 import numpy as np
 
-from .augment.core import AugmentedParams, Context, Step, Track, check_track, running_reference
+from . import rand
+from .augment.core import AugmentedParams, Context, Noise, Step, Track, check_track, running_reference
 from .base import Generator, Seed
 from .table import offsets
 
@@ -113,15 +115,15 @@ class BatchSampler:
         source, keys, rows = np.empty(self.batch_size, np.int64), np.empty(self.batch_size, np.uint64), np.empty(self.batch_size, np.int64)
         tables, steps = [], []
         for j, (src, at, child) in enumerate(zip(self.sources.values(), np.split(place, np.cumsum(counts)[:-1]), children)):
-            table_seed, key_seed = child.spawn(2)
+            table_seed, key_seed, settings_seed = child.spawn(3)
             source[at], rows[at] = j, np.arange(len(at))
             keys[at] = key_seed.generate_state(len(at), np.uint64) if len(at) else []
             table = src.generator.sample_table(len(at), np.random.default_rng(table_seed))
-            steps.append(self._simulate(src, table, keys[at], values, observed, at))
+            steps.append(self._simulate(src, table, keys[at], settings_seed, values, observed, at))
             tables.append(table)
         return Batch(values, observed, source, self.names, keys, tuple(tables), rows, tuple(steps))
 
-    def _simulate(self, src: Source, table, keys, values, observed, at) -> tuple:
+    def _simulate(self, src: Source, table, keys, settings_seed, values, observed, at) -> tuple:
         """Simulate the table's rows into ``values[at]`` (and ``observed[at]``); returns each row's
         step settings (empty when the source has no steps)."""
         n, L = len(keys), self.length
@@ -129,31 +131,35 @@ class BatchSampler:
             values[at] = src.generator.simulate_table(table, np.full(n, L), keys).reshape(n, L)
             return ()
 
-        settings = tuple(_step_settings(src.steps, key) for key in keys)
+        # Each step's settings for every row, from a stream of the step's own; then per row.
+        per_step = [step.sample_rows(n, np.random.default_rng(s))
+                    for step, s in zip(src.steps, settings_seed.spawn(len(src.steps)))]
+        settings = tuple(zip(*per_step)) if n else ()
         lengths = [_input_lengths(src.steps, s, L) for s in settings]  # per row: before each step, then L
         flat, ref = src.generator.simulate_with_reference(table, [m[0] for m in lengths], keys)
         starts = offsets([m[0] for m in lengths])
-        for i, (s, key) in enumerate(zip(settings, keys)):
-            a, b = starts[i], starts[i + 1]
-            x = flat[a:b]
-            level, scale = (ref[0][a:b], ref[1][a:b]) if ref is not None else running_reference(x)
-            track = Track(x, np.ones(len(x), bool), level, scale)
-            for step, p, rng, m in zip(src.steps, s, _noise(key, len(src.steps)), lengths[i][1:]):
-                track = step.apply(p, track, rng, Context(src.generator, int(key), m))
+        tracks = []
+        for a, b in zip(starts[:-1], starts[1:]):
+            level, scale = (ref[0][a:b], ref[1][a:b]) if ref is not None else running_reference(flat[a:b])
+            tracks.append(Track(flat[a:b], np.ones(b - a, bool), level, scale))
+
+        # Step by step, each over all the rows.
+        noises = [_noise(key, len(src.steps)) for key in keys]
+        for j, step in enumerate(src.steps):
+            contexts = [Context(src.generator, int(key), m[j + 1]) for key, m in zip(keys, lengths)]
+            tracks = step.apply_rows(per_step[j], tracks, [r[j] for r in noises], contexts)
+        for i, track in enumerate(tracks):
             check_track(track, L, src.generator.name)
             values[at[i]], observed[at[i]] = track.values, track.observed
         return settings
 
 
-def _step_settings(steps: Sequence[Step], key) -> tuple:
-    """A row's step settings, each step from a stream of its own (salt 0)."""
-    seeds = np.random.SeedSequence([int(key), 0]).spawn(len(steps))
-    return tuple(step.sample_params(np.random.default_rng(s)) for step, s in zip(steps, seeds))
+def _noise(key, n: int) -> list[Noise]:
+    """A row's noise per step: children of the row's key, apart from the generator's streams."""
+    return Noise(rand.child(key, NOISE)).spawn(n)
 
 
-def _noise(key, n: int) -> list[np.random.Generator]:
-    """A row's noise stream per step (salt 1)."""
-    return [np.random.default_rng(s) for s in np.random.SeedSequence([int(key), 1]).spawn(n)]
+NOISE = 1 << 40  # the salt of a row's step noise
 
 
 def _input_lengths(steps: Sequence[Step], settings: tuple, length: int) -> list[int]:

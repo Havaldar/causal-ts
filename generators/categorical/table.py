@@ -290,12 +290,13 @@ def _arrays(t: CategoricalTable) -> tuple:
             t.level, t.scale)
 
 
-def simulate(table: CategoricalTable, lengths, keys) -> tuple[np.ndarray, np.ndarray]:
-    """(values, states) of every row, end to end."""
+def simulate(table: CategoricalTable, lengths, keys, numeric: bool = True) -> tuple[np.ndarray, np.ndarray]:
+    """(values, states) of every row, end to end. With ``numeric=False`` only the states are
+    finished (the values' seasonality and scaling, which never steer the chain, are skipped)."""
     n = int(np.sum(lengths))
     values, states = np.empty(n), np.empty(n, np.int64)
     _simulate(values, states, offsets(lengths), np.asarray(keys, np.uint64), _arrays(table), table.seasons.arrays(),
-              table.numeric_seasons.arrays(), table.shocks.arrays())
+              table.numeric_seasons.arrays(), table.shocks.arrays(), numeric)
     return values, states
 
 
@@ -311,10 +312,10 @@ def reference(table: CategoricalTable, lengths) -> tuple[np.ndarray, np.ndarray]
 
 
 @njit(parallel=True, cache=True)
-def _simulate(values, states, starts, keys, model, seasons, numeric_seasons, sh):
+def _simulate(values, states, starts, keys, model, seasons, numeric_seasons, sh, numeric):
     for i in prange(keys.size):
         a, b = starts[i], starts[i + 1]
-        _row(values[a:b], states[a:b], i, keys[i], model, seasons, numeric_seasons, sh)
+        _row(values[a:b], states[a:b], i, keys[i], model, seasons, numeric_seasons, sh, numeric)
 
 
 @njit(cache=True)
@@ -331,7 +332,7 @@ def _drifted(x, last, j, t, a, stream):
 
 
 @njit(cache=True)
-def _row(values, states, i, key, model, seasons, numeric_seasons, sh):
+def _row(values, states, i, key, model, seasons, numeric_seasons, sh, numeric):
     """generator.py's step loop for row i."""
     (ordered_, n_states, law_, scales_, shape_, means_, up_, down_, pull_, home_, costs_, drift_sd_, drift_a_,
      s_push, s_mobility, s_attraction, momentum_, memory_, fb_push_, fb_mobility_, fb_attr, ev_push_, ev_mobility_,
@@ -418,6 +419,8 @@ def _row(values, states, i, key, model, seasons, numeric_seasons, sh):
         f = 3 * math.tanh(val / 3)
         jmp = jumps[t] / jump_scale if jump_scale > 0 else 0.0
 
+    if not numeric:
+        return
     for m in range(numeric_seasons[0][i]):
         values += shape(t_all, i, m, numeric_seasons)
     for t in range(n):

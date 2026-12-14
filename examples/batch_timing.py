@@ -13,7 +13,7 @@ import time
 import numpy as np
 
 from generators import REGISTRY
-from generators.augment import Missingness, Spikes
+from generators.augment import Clip, LevelShift, Missingness, Spikes, Stuck
 from generators.batch import BatchSampler, Source
 
 
@@ -31,9 +31,13 @@ def mixed(batch_size, length, threads, steps=()):
     return BatchSampler({k: Source(c(), steps=steps) for k, c in sorted(REGISTRY.items())}, batch_size, length, threads)
 
 
+TWO = (Spikes(), Missingness())
+FIVE = (Spikes(), LevelShift(), Stuck(), Clip(), Missingness())
+
+
 def worker(args):
-    batch_size, length, reps = args
-    return reps / (timed(mixed(batch_size, length, 1), reps) * reps)
+    batch_size, length, reps, steps = args
+    return 1 / timed(mixed(batch_size, length, 1, steps), reps)
 
 
 def main(batch_size=512, length=8192):
@@ -46,11 +50,15 @@ def main(batch_size=512, length=8192):
             print(f"  {name:13s} {t * 1e3:7.0f} ms per batch of only {name}")
         t = timed(mixed(batch_size, length, threads))
         print(f"  {'mixed':13s} {t * 1e3:7.0f} ms per batch ({1 / t:.1f} batches/s)")
-        t = timed(mixed(batch_size, length, threads, (Spikes(), Missingness())), 3)
-        print(f"  {'+ 2 steps':13s} {t * 1e3:7.0f} ms per batch, with spikes and missingness on every row\n")
+        for label, steps in (("+ 2 steps", TWO), ("+ 5 steps", FIVE)):
+            t = timed(mixed(batch_size, length, threads, steps), 3)
+            print(f"  {label:13s} {t * 1e3:7.0f} ms per batch ({1 / t:.1f} batches/s), with "
+                  + ", ".join(s.name for s in steps) + " on every row")
+        print()
     with mp.get_context("spawn").Pool(cores) as pool:
-        rates = pool.map(worker, [(batch_size, length, 8)] * cores)
-    print(f"{cores} processes, 1 thread each: {sum(rates):.1f} batches/s in all")
+        for label, steps in (("no steps", ()), ("+ 2 steps", TWO), ("+ 5 steps", FIVE)):
+            rates = pool.map(worker, [(batch_size, length, 6, steps)] * cores)
+            print(f"{cores} processes, 1 thread each, {label}: {sum(rates):.1f} batches/s in all")
 
 
 if __name__ == "__main__":

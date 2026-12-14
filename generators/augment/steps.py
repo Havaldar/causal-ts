@@ -28,9 +28,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+from numba import njit
 
 from .. import shocks
-from .core import Context, Step, Track, log_uniform, running_quantile
+from .core import Context, Step, Track, log_uniform, running_quantile, running_quantiles
 
 SIDES = ("lower", "upper")
 
@@ -42,12 +43,9 @@ def _check(cond: bool, settings, msg: str):
 
 def _events(n: int, rate: float, rng) -> tuple[np.ndarray, np.ndarray]:
     """Steps where an event happens (each with probability ``rate``), and for each a fresh
-    uniform to size it: one uniform u_t per step, an event where u_t < rate, and then u_t / rate
-    is uniform on [0, 1) and independent of which steps had events. One draw per step from one
-    stream, so the first n steps are the same at any length."""
-    u = rng.random(n)
-    hits = np.flatnonzero(u < rate)
-    return hits, u[hits] / rate if rate > 0 else u[hits]
+    uniform to size it (``Noise.events``: one draw per event, the first n steps the same at
+    any length)."""
+    return rng.events(n, rate)
 
 
 def _signed_laplace(v: np.ndarray, up: float) -> np.ndarray:
@@ -60,16 +58,34 @@ def _signed_laplace(v: np.ndarray, up: float) -> np.ndarray:
 
 def _geometric_runs(n: int, rate: float, mean_duration: float, rng) -> np.ndarray:
     """A boolean mask of runs: each step starts a run with probability ``rate``; a run lasts a
-    geometric number of steps (>= 1) with mean ``mean_duration``. The i-th run's duration is the
-    i-th draw of a stream of its own, so the mask's start doesn't depend on n; runs that
+    geometric number of steps (>= 1) with mean ``mean_duration``. The i-th run's duration comes
+    from the i-th event's own uniform, so the mask's start doesn't depend on n; runs that
     overlap merge."""
     onsets, u = _events(n, rate, rng)
     p = 1.0 / max(mean_duration, 1.0)
     durations = np.maximum(np.ceil(np.log1p(-u) / np.log1p(-p)), 1).astype(np.int64) if p < 1 else np.ones(onsets.size, np.int64)
-    depth = np.zeros(n + 1, np.int64)  # +1 where a run starts, -1 where it ends; covered where the sum > 0
-    np.add.at(depth, onsets, 1)
-    np.add.at(depth, np.minimum(onsets + durations, n), -1)
-    return np.cumsum(depth[:n]) > 0
+    return _cover(n, onsets, durations)
+
+
+@njit(cache=True)
+def _cover(n, onsets, durations):
+    """True on the steps of each run (onsets[i] for durations[i] steps)."""
+    mask = np.zeros(n, np.bool_)
+    for a, d in zip(onsets, durations):
+        mask[a:min(a + d, n)] = True
+    return mask
+
+
+@njit(cache=True)
+def _hold(values, stuck):
+    """Each stuck step shows the last value before it that wasn't stuck (the first value, if
+    the series starts stuck)."""
+    out, last = np.empty_like(values), 0
+    for t in range(values.size):
+        if not stuck[t]:
+            last = t
+        out[t] = values[last]
+    return out
 
 
 def _constant(a: np.ndarray, n: int) -> np.ndarray | None:
@@ -168,11 +184,12 @@ class Bound:
         if self.kind == "quantile":
             _check(0 <= self.value <= 1 and 1 <= self.min_count <= self.window, self, "need a quantile in [0, 1] and 1 <= min_count <= window")
 
-    def threshold(self, track: Track) -> np.ndarray:
+    def threshold(self, track: Track, quantile: np.ndarray | None = None) -> np.ndarray:
+        """The bound at each step (``quantile``: the running quantile, if already worked out)."""
         if self.kind == "reference":
             return track.level + self.value * track.scale
         if self.kind == "quantile":
-            return running_quantile(track.values, self.value, self.window, self.min_count)
+            return running_quantile(track.values, self.value, self.window, self.min_count) if quantile is None else quantile
         return np.full(len(track), self.value)
 
 
@@ -190,8 +207,8 @@ class ClipSettings:
                 b.check()
 
 
-def _clip(y, bound: Bound, track: Track, side: str):
-    c = bound.threshold(track)
+def _clip(y, bound: Bound, track: Track, side: str, quantile=None):
+    c = bound.threshold(track, quantile)
     on = np.isfinite(c)
     c = np.where(on, c, y)
     if bound.softness > 0:
@@ -237,12 +254,22 @@ class Clip(Step):
         return Bound(kind, 0.0, softness)
 
     def apply(self, p, track, rng, context):
-        y = track.values
-        if p.lower is not None:
-            y = _clip(y, p.lower, track, "lower")
-        if p.upper is not None:
-            y = _clip(y, p.upper, track.replace(values=y), "upper")
-        return track.replace(values=y)
+        return self.apply_rows([p], [track], [rng], [context])[0]
+
+    def apply_rows(self, settings, tracks, noises, contexts):
+        """Floors, then ceilings (measured on the floored values), each over all the rows, with
+        the rows' running quantiles worked out together in one parallel compiled loop."""
+        ys = [t.values for t in tracks]
+        for side in SIDES:
+            rows = [i for i, p in enumerate(settings) if getattr(p, side) is not None]
+            bounds = [getattr(settings[i], side) for i in rows]
+            on = [(i, b) for i, b in zip(rows, bounds) if b.kind == "quantile"]
+            found = running_quantiles([ys[i] for i, _ in on], [b.value for _, b in on], [b.window for _, b in on],
+                                      [b.min_count for _, b in on])
+            quantiles = {i: q for (i, _), q in zip(on, found)}
+            for i, b in zip(rows, bounds):
+                ys[i] = _clip(ys[i], b, tracks[i].replace(values=ys[i]), side, quantiles.get(i))
+        return [t.replace(values=y) for t, y in zip(tracks, ys)]
 
 
 # Quantize
@@ -561,8 +588,7 @@ class Stuck(_Fault):
         stuck = self.runs(p, track, rng)
         if not stuck.any():
             return track
-        last_good = np.maximum.accumulate(np.where(stuck, -1, np.arange(len(track))))  # -1 before the first good step
-        return track.replace(values=track.values[np.maximum(last_good, 0)])
+        return track.replace(values=_hold(track.values, stuck))
 
 
 class Dropout(_Fault):

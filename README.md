@@ -99,19 +99,32 @@ the rows, in parallel threads); the rows land in shuffled places. Every row has 
 its own (a 64-bit key from the batch seed; `generators/rand.py`), so a row's path depends only on
 its model and key, and prefixes stay exact (KernelSynth's FFT draw aside). Each generator's
 `simulate` runs the same compiled loop on a table of one row, so there is one implementation.
-Generators without tables, and augmentation steps, go one row at a time.
+Generators without tables go one row at a time.
 
-Speed at 512 x 8192, mixed equally, on a 4-core cloud machine (`examples/batch_timing.py`):
+Augmentation steps run step by step, each over all the rows of a source (`Step.sample_rows`,
+`Step.apply_rows`). A step's noise is a `Noise`: a 64-bit key for compiled streams of uniforms,
+so a row's noise costs nothing to set up (no numpy generator per row and step). Events (spikes,
+breaks, fault runs, random gaps) skip ahead to the next event, one draw per event. By default a
+step loops over its rows in Python; where rows are faster together the step overrides
+`apply_rows`, and its per-series `apply` is `apply_rows` on one row: `StateGaps` runs every row's
+chain in one parallel compiled loop (the categorical kernel, states only) and `Clip` every row's
+running quantiles. In a batch, `StateGaps` always runs a chain of its own, since a categorical
+row's own states aren't kept.
 
-| | per batch | batches/s |
-|---|---|---|
-| 1 thread | 340 ms | 3.0 |
-| 4 threads | 124 ms | 8.1 |
-| 4 processes, 1 thread each (as data-loader workers) | | 11.0 |
-| 4 threads, spikes + missingness on every row | 410 ms | 2.4 |
+Speed at 512 x 8192, the four generators mixed equally, on a 4-core cloud machine
+(`examples/batch_timing.py`; "5 steps" is spikes, level_shift, stuck, clip and missingness, all on
+every row):
 
-One core per batch: Categorical and TSI about 0.9-1 ms per row, Classical and KernelSynth about
-0.4 ms. Augmentation steps cost about 0.3 ms per row each, mostly Python per row.
+| | no steps | spikes + missingness | 5 steps |
+|---|---|---|---|
+| 1 thread | 455 ms (2.2/s) | 618 ms (1.6/s) | 958 ms (1.0/s) |
+| 4 threads | 186 ms (5.4/s) | 320 ms (3.1/s) | 492 ms (2.0/s) |
+| 4 processes, 1 thread each (as data-loader workers) | 7.7/s | 6.0/s | 4.1/s |
+
+One core per batch: Categorical and TSI about 1.3 ms per row, Classical and KernelSynth about
+0.55 ms. Spikes and missingness add about 0.3 ms per row, the five steps about 1 ms; the costliest
+parts are Clip's running quantiles (about 0.8 ms per quantile bound) and StateGaps' chains, which
+run in parallel threads, and the rest is Python per row.
 
 ## Augmentations (`generators/augment/`)
 
@@ -165,8 +178,8 @@ change the number of steps, so the base series is generated as long as they need
 `examples/augmentations.py` draws each step before and after (`examples/augmentations.png`).
 
 Speed: most steps take well under 0.1 ms on 2048 points and about 0.2-1.5 ms on 100k (one or
-two vectorised passes; events such as spikes, breaks and fault runs draw one uniform per step and
-size each event from it). The exceptions are `Mix`, which costs as much as generating its extra
+two vectorised passes; events such as spikes, breaks and fault runs skip ahead from one event to
+the next, a geometric gap and a size per event). The exceptions are `Mix`, which costs as much as generating its extra
 series; `Aggregate`, whose input is `block` times longer; and `Clip` with a running quantile,
 which keeps a sorted window (up to ~11 ms per 100k points at a 512-step window; windows over
 1024 switch to an O(n log n) Fenwick tree). `examples/augmentation_timing.py` prints the numbers.
