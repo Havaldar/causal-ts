@@ -2,6 +2,9 @@
 
     python -m generators.classical.fit_econ [n_random] [n_local]
 
+Fits the noise model only: every candidate runs with STATIONARY (one stationary regime, the
+identity map), since the corpus holds stationary transformed series.
+
 Searches a dozen and a half interpretable knobs (probabilities and range ends) to minimise
 evaluation.score's loss with the econ features (shape, volatility clustering, tail weight).
 The five best are re-scored held-out (fresh seeds, more draws: the search loss is noisy and
@@ -20,7 +23,7 @@ from evaluation.features import features
 from evaluation.score import ECON_ATOMS, ECON_KEYS, Target
 from evaluation.search import nice, search
 
-from .generator import PRIOR, Classical
+from .generator import PRIOR, STATIONARY, Classical
 
 N_SEARCH = 600  # task-balanced draws per candidate: stable quantiles at ~1 s per candidate
 
@@ -48,6 +51,7 @@ def prior(t) -> dict:
     mixing = {"independent": t["p_independent"], "segments": t["p_segments"], "softmax": t["p_softmax"]}
     clustered = t["p_clustered"] / 5  # the five clustering models are hard to tell apart by these features: equal shares
     return {
+        **STATIONARY,
         "core_persistence": (0.0, t["core_persistence"]), "core_positive": t["p_core_positive"],
         "intercept_scale": t["intercept_scale"],
         "noise_scale": (1 / np.sqrt(t["noise_spread"]), np.sqrt(t["noise_spread"])),

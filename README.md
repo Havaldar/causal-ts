@@ -36,14 +36,57 @@ base kernels); Classical's are a `ClassicalModel`: a list of `Component` core eq
 `u_t = intercept + sum_i ar_i u_{t-i} + noise_scale e_t` (sum |ar| < 1), a shared filter
 `A(B)(1 - Phi B^s) y_t = u_t` (`shared_ar`, `seasonal_period`, `seasonal_coef`), a mixing scheme
 (`Independent`, `Segments`, `Softmax`), a volatility model (`Constant`, `ARCH`, `GARCH`, `GJR`,
-`TGARCH`, `StochVol`) and a jump model (`NoJumps`, `PoissonJumps`, `HawkesJumps`).
+`TGARCH`, `StochVol`) and a jump model (`NoJumps`, `PoissonJumps`, `HawkesJumps`), wrapped in
+`Dynamics` (the noise model or `Fractional(hurst)`, the units `level` and `scale`, 1 to 3
+`Regime(reversion, scale, offset)` with a categorical `Dwell` when there are several, a TSI trend
+and seasonal shapes for the target, a `Slope(sd, damping)` and an `Observation(map, gain, centre,
+size, noise)`).
+
+### Classical's dynamics (`generators/classical/dynamics.py`)
+
+Per series: the driving noise eps_t (unit variance), then one forward recursion
+
+    x_t = x_{t-1} + kappa_r (target_t - x_{t-1}) + v_t + scale s_r eps_t
+    target_t = level + scale (offset_r + T(t) + S(t))
+    v_t = (1 - damping) v_{t-1} + scale slope_sd eta_t
+    y_t = g((x_t - level) / scale + observation noise)
+
+with r the regime at step t. Read in noise sds: `level` and `scale` only set the units, so with
+kappa = 1, no trend, no slope and the identity map the series is the noise model's own.
+
+- **Driving noise**: the noise model's series standardized by its own mean and sd (80%), or
+  fractional noise (20%, Hurst U(0.2, 0.95)): ARFIMA(0, d, 0) with d = H - 1/2, white noise
+  through the fractional-differencing filter kept for 8192 lags and scaled to unit variance. Its
+  correlations fall off as k^(2H - 2) like fractional Gaussian noise, and since each value only
+  uses earlier draws the prefixes stay exact at any length (an exact FFT draw of fGn would change
+  with the length asked for).
+- **Reversion** kappa per regime: 1 (stationary, 40%), LogU(1e-4, 0.5) (mean reverting, 35%) or
+  0 (random walk, 25%).
+- **Regimes**: 1 (60%), 2 (30%) or 3 (10%). With several, each has its own kappa, a noise scale
+  exp(N(0, 0.5)) and a target offset N(0, 2) sds; a regime lasts a whole dwell drawn from the
+  categorical generator's laws (geometric, Weibull, Lomax; mean LogU(50, 2000) steps), then the
+  chain moves to one of the others. The first regime is drawn by its share of time.
+- **Target**: TSI's trend (flat 60%, spline 20%, RBF spline 20%) and 0 to 2 Fourier seasonal
+  shapes (60%, 30%, 10%), in noise sds.
+- **Slope** (15%): a wandering slope with sd LogU(1e-5, 1e-3) sds per step, damped in half the
+  series (half-life LogU(100, 1e5) steps).
+- **Start**: as though the level had already run 200 steps from its target.
+- **Observation**: identity (55%), exp (25%), logistic (10%) or softplus (10%). The steepness is
+  set from how far the latent moves in 1000 steps (its "span"), so exp moves the series by a
+  factor of e^LogU(0.05, 1) per span and logistic or softplus bend over LogU(0.5, 4) spans; exp
+  and softplus are scaled by LogU(0.1, 1000). Observation noise in 30% of series, LogU(0.05, 1)
+  sds.
+
+The reference is the exact mean and variance recursion of (x, v) with white noise and the
+time-averaged regime, put through g (level g(mean), scale half the spread of g over mean +- sd).
+`examples/classical_dynamics.py` draws one model per feature and a page of prior samples.
 
 ## Generators
 
 | Name | What it is |
 |---|---|
 | `kernel_synth` | Stationary KernelSynth: a probabilistic grammar composes a Gaussian-process kernel from continuous priors, then one exact FFT draw. Length-agnostic: a prefix of a long sample is distributed like a short one. Priors fitted to fev. |
-| `classical` | Classical econometrics: a mixture autoregressive model (Wong & Li 2000), after Nixtla SynForecast's `MARGenerator`: a regime-switching AR core passed through one shared stationary filter (AR and seasonal). Regimes chosen independently each step, by contiguous segments with their own mix, or by a softmax of the recent standardised values; shocks with constant, ARCH, GARCH, GJR, TGARCH or stochastic volatility; normal / t / Laplace innovations; jumps from a Poisson or a self-exciting Hawkes process, which enter like shocks and so die away through the AR filter. Series are stationary. Stable by construction for any switching; exact paths are prefix-consistent; about 0.4 ms per 8192 points in a batch, one core (numba). Priors fitted to stationary economic and financial series (jumps by hand). |
+| `classical` | Stochastic dynamics around an econometric noise model. A latent level moves by x_t = x_{t-1} + kappa (target_t - x_{t-1}) + v_t + s eps_t and is observed through y = g(x) + noise. kappa runs from 1 (the noise itself, today's stationary series) through slow mean reversion (OU) to 0 (a random walk); the target is a level plus TSI's trend and Fourier seasonality; v_t is an optional wandering, possibly damped slope (local linear trend); 1 to 3 regimes switch kappa, the noise scale and the target, with the categorical generator's dwell laws; g is the identity, exp (geometric, price-like), logistic (a share in (0, 1)) or softplus (positive). The driving noise eps_t is either the mixture autoregressive model below, standardized, or long-memory fractional noise. The noise model is a mixture autoregressive model (Wong & Li 2000), after Nixtla SynForecast's `MARGenerator`: a regime-switching AR core passed through one shared stationary filter (AR and seasonal). Regimes chosen independently each step, by contiguous segments with their own mix, or by a softmax of the recent standardised values; shocks with constant, ARCH, GARCH, GJR, TGARCH or stochastic volatility; normal / t / Laplace innovations; jumps from a Poisson or a self-exciting Hawkes process, which enter like shocks and so die away through the AR filter. Prefix-exact; about 1 ms per 8192 points in a batch, one core (numba), 0.5 ms for the noise model alone. The noise model's priors are fitted to stationary economic and financial series (jumps by hand); the dynamics' priors are by hand. `Classical(STATIONARY)` turns the dynamics off and gives exactly the series the noise model gave before. |
 | `tsi` | Trend + seasonality + irregular, after Nixtla SynForecast's `TSIGenerator`: a flat trend, a linear spline or its RBF-smoothed version (knots from t = 0 for as long as the series runs, at gaps of G U(0.5, 1.5) steps with G = 1024 / LogU(1, 1024), and an independent slope per knot on a time scale of its own), 0-3 random Fourier seasonal shapes (period within about 10% of a calendar or trading-day bar period, up to 10 harmonics with random coefficients, zero mean), and noise from the shared shock models (normal / t / Laplace, optional clustered volatility and AR(1), and Poisson or Hawkes jumps as one-step outliers), combined additively or multiplicatively (additive in logs, so positive). Everything is defined per step rather than relative to the series' length, so prefixes are exact. About 0.9 ms per 8192 points in a batch, one core. Not yet fitted. |
 | `categorical` | A chain of labelled states and the numeric series they drive, both returned. Each step the chain decides whether to leave (a dwell law per state: geometric, Weibull or heavy-tailed Lomax) and then where to: ordered states move with their own decreasing profile up and down, so P(i -> j) never increases with the distance on either side at any step (staying included); unordered states by random costs, with rare moves. The matrix drifts (OU in logs), and transitions can follow seasonal cycles, momentum (moves run on; unordered: routines repeat), feedback from the numeric series and jumps in it (Poisson or Hawkes events that switch states). Each state shifts the numeric series' level and noise. Labels from a library of 16 schemas (credit ratings, machine status, sleep stages, market sessions, ...) with matching effects, or neutral or shuffled names. Prefix-exact; about 1 ms per 8192 points in a batch, one core. Priors by hand. |
 | `event_pulses` | Events and pulses (shot noise): a baseline plus one or two trains of shaped pulses, y_t = scale (b_t + sum_k a_k h((t - tau_k) / w_k)). Event times are periodic (a metronome with optional jitter and subdivided beats that fire with probability `fill`: rhythms), Poisson, Hawkes (bursts, counted per step as the shared jumps are) or a renewal process with gamma or Weibull gaps (lumpy demand). Each pulse is a one-step spike, a box, a triangle, a fast rise with an exponential decay, a Gaussian bump, a ramp that resets at the next event (sawtooth) or a step (level shifts). Amplitudes are a size times a constant, log-normal, AR(1)-over-events, trending or cyclical factor, with a random sign. The baseline is none (intermittent demand, clicks) or a slow, quiet TSI series. Prefix-exact; about 0.55 ms per 8192 points in a batch, one core. Priors by hand. |
@@ -143,12 +186,13 @@ every row):
 
 | | no steps | spikes + missingness | 5 steps |
 |---|---|---|---|
-| 1 thread | 455 ms (2.2/s) | 618 ms (1.6/s) | 958 ms (1.0/s) |
-| 4 threads | 186 ms (5.4/s) | 320 ms (3.1/s) | 492 ms (2.0/s) |
-| 4 processes, 1 thread each (as data-loader workers) | 7.7/s | 6.0/s | 4.1/s |
+| 1 thread | 398 ms (2.5/s) | 593 ms (1.7/s) | 823 ms (1.2/s) |
+| 4 threads | 146 ms (6.8/s) | 283 ms (3.5/s) | 524 ms (1.9/s) |
+| 4 processes, 1 thread each (as data-loader workers) | 8.6/s | 4.9/s | 4.6/s |
 
-One core per batch: Categorical and TSI about 1.3 ms per row, Classical and KernelSynth about
-0.55 ms. Spikes and missingness add about 0.3 ms per row, the five steps about 1 ms; the costliest
+One core per batch: Categorical, Classical and TSI about 0.9 to 1 ms per row (Classical's
+noise model alone 0.5 ms; its TSI trend is most of the rest), KernelSynth about 0.45 ms. Timings
+on this shared machine vary by about 20% from run to run. Spikes and missingness add about 0.3 ms per row, the five steps about 1 ms; the costliest
 parts are Clip's running quantiles (about 0.8 ms per quantile bound) and StateGaps' chains, which
 run in parallel threads, and the rest is Python per row.
 
@@ -252,9 +296,9 @@ python -m evaluation.fev                              # download fev_bench (~650
 python -m evaluation.screen                           # which fev tasks a stationary GP can model
 python -m evaluation.econ                             # download the econ corpus (~60 MB)
 python -m evaluation.compare kernel_synth --plot      # fev: feature quantiles, held-out loss, plot
-python -m evaluation.compare classical --corpus econ --plot  # econ: the same for Classical
+python -m evaluation.compare classical --corpus econ --plot  # econ: the same for Classical's noise model
 python -m generators.kernel_synth.fit_fev             # refit KernelSynth's priors
-python -m generators.classical.fit_econ                     # refit Classical's priors
+python -m generators.classical.fit_econ                     # refit Classical's noise-model priors (dynamics off)
 ```
 
 ## Development

@@ -90,7 +90,7 @@ def test_sampled_series_with_jumps_stay_finite_to_100k(gen):
     seen = 0
     for i in range(200):
         params = gen.sample_params(streams((11, i))[0])
-        jumps = params.jumps if isinstance(gen, Classical) else params.irregular.jumps
+        jumps = getattr(params.noise, "jumps", NoJumps()) if isinstance(gen, Classical) else params.irregular.jumps
         if not isinstance(jumps, NoJumps):
             seen += 1
             assert np.all(np.isfinite(gen.generate_from(params, 100_000, (11, i)).values))

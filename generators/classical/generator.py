@@ -1,7 +1,26 @@
-"""Classical series: a mixture autoregressive (MAR) model, after Wong & Li (2000) and Nixtla
-SynForecast's MARGenerator, with volatility models and jumps in its shocks.
+"""Classical series: stochastic dynamics around a mixture autoregressive noise model.
 
-A switching core, filtered by one shared linear filter (ar.py):
+One latent level that can revert, wander or switch regimes, observed through a map:
+
+    x_t = x_{t-1} + kappa_r (target_t - x_{t-1}) + v_t + scale s_r eps_t
+    target_t = level + scale (offset_r + T(t) + S(t))
+    y_t = g((x_t - level) / scale + noise)
+
+  - reversion kappa per regime: 1 is no memory (x is the target plus noise, today's stationary
+    series), small is an Ornstein-Uhlenbeck level, 0 a random walk; regimes switch kappa, the
+    noise scale s and the target offset, by a two- or three-state chain with the categorical
+    generator's dwell laws;
+  - the target moves with TSI's trend and seasonal shapes; a slope v_t that wanders (optionally
+    damped) gives local linear trends, as ETS with a trend or ARIMA with d = 2;
+  - the driving noise eps_t is the mixture autoregressive model below in its own units, or
+    fractional noise (ARFIMA(0, d, 0), the discrete fractional Gaussian noise: long memory, and
+    fractional Brownian motion once it is walked);
+  - g is the identity, exp (geometric Brownian motion and its kin: positive prices), logistic
+    (bounded shares) or softplus (positive rates).
+
+The noise model is a mixture autoregressive (MAR) model, after Wong & Li (2000) and Nixtla
+SynForecast's MARGenerator, with volatility models and jumps in its shocks. A switching core,
+filtered by one shared linear filter (ar.py):
 
     u_t = c_k + sum_i phi_{k,i} u_{t-i} + sigma_k e_t,      e_t = s_t z_t + J_t
     A(B) (1 - Phi B^s) y_t = u_t
@@ -13,16 +32,21 @@ A switching core, filtered by one shared linear filter (ar.py):
     or Laplace z_t;
   - jumps J_t (shocks.py) come from a Poisson or a self-exciting Hawkes process, with
     heavy-tailed sizes in units of the shocks' sd; a jump enters the core like a shock, so it
-    is a spike that dies away through the AR filter, not a lasting shift in level;
+    is a spike that dies away through the AR filter, not a lasting shift in level (until the
+    dynamics walk it: then it is a jump diffusion's lasting jump);
   - stability is guaranteed by construction for every scheme: each core equation has
     sum |phi| < 1 and the shared filter is stationary (see ar.py for why that suffices).
 
-The output is the stationary y itself. Nothing depends on the series length: the chain starts
-at the model's mean and runs a burn-in set by the model, and shocks, regime draws, volatility
-noise, segments and jumps each come from their own stream, so for a given seed the series of length n
-is exactly the first n points of any longer one. Values are not standardised per series, since
-that would tie every point's scale to the length. The step loop is compiled with numba, for one
-series or a whole batch (table.py).
+With kappa = 1, one regime, a fixed target and the identity map, y is the noise model's own series
+(``STATIONARY`` gives that prior: the fitted econometric model as it was). A ``ClassicalModel`` on
+its own is simulated that way too.
+
+Nothing depends on the series length: the noise model starts at its mean and runs a burn-in set by
+the model; the level starts as though it had run ``start_age`` steps from its target. Every part
+draws from its own stream in time order, so for a given seed the series of length n is exactly
+the first n points of any longer one.
+Values are not standardised per series, since that would tie every point's scale to the length.
+The step loops are compiled with numba, for one series or a whole batch (table.py, dynamics.py).
 """
 
 from __future__ import annotations
@@ -34,7 +58,12 @@ import numpy as np
 
 from .. import rand, shocks
 from ..base import Generator
+from ..categorical.generator import PRIOR as CATEGORICAL_PRIOR
+from ..categorical.generator import Dwell
 from ..shocks import abs_moment, check_innovation
+from ..tsi.components import Flat, Fourier, RBFSpline, Spline
+from ..tsi.generator import PRIOR as TSI_PRIOR
+from . import dynamics as D
 from . import mixing as mx
 from . import table as T
 from .ar import Component, is_stationary_ar, moments, pacf_to_ar, stack
@@ -98,7 +127,48 @@ PRIOR = {
     # several half-lives. The seasonal factor is started from its stationary level instead
     # (see simulate), since its memory can be thousands of steps.
     "burn_in": 200, "burn_in_per_lag": 5,
+    # The dynamics around the noise model, all by hand (not fitted). Every scale below is in the
+    # noise model's own sds, and every step count in steps.
+    # Driving noise: 80% the noise model above, 20% fractional noise with Hurst exponent
+    # U(0.2, 0.95) (anti-persistent to strong long memory), its memory kept for 8192 lags.
+    "noises": {"classical": 0.8, "fractional": 0.2}, "hurst": (0.2, 0.95), "fractional_memory": 8192,
+    # Drift per regime: 40% stationary (kappa = 1, no memory: the target plus noise), 35%
+    # reverting with kappa LogU(1e-4, 0.5) (half-lives of about 1 to 7000 steps), 25% a random
+    # walk (kappa = 0).
+    "drifts": {"stationary": 0.4, "reverting": 0.35, "walk": 0.25}, "reversion": (1e-4, 0.5),
+    # Regimes: one 60%, two 30%, three 10%. With two or more, each has a noise scale exp(N(0, 0.5))
+    # and a target offset N(0, 2); dwell laws as the categorical generator's, mean dwell
+    # LogU(50, 2000) steps per regime.
+    "regimes": {1: 0.6, 2: 0.3, 3: 0.1}, "regime_scale_sd": 0.5, "regime_offset_sd": 2.0,
+    "dwell_laws": CATEGORICAL_PRIOR["dwell_laws"], "weibull_shape": CATEGORICAL_PRIOR["weibull_shape"],
+    "lomax_shape": CATEGORICAL_PRIOR["lomax_shape"], "regime_dwell": (50.0, 2000.0),
+    # The target's moving part: TSI's trend shapes (but 60% flat) and 0, 1 or 2 seasonal shapes
+    # with probabilities 0.6, 0.3, 0.1, with TSI's periods, harmonics and amplitudes.
+    "trends": {"flat": 0.6, "spline": 0.2, "rbf": 0.2}, "seasons": (0.6, 0.3, 0.1),
+    **{k: TSI_PRIOR[k] for k in ("gap_horizon", "gap_rate", "gap_spread", "movement", "slope_scale", "rbf_width",
+                                 "periods", "period_jitter", "max_harmonics", "harmonic_decay", "amplitude")},
+    # A wandering slope in 15% of series, sd LogU(1e-5, 1e-3) per step (over 8192 steps an
+    # undamped one moves the level about 4 to 400 sds); half of them damped, half-life
+    # LogU(100, 10^5) steps.
+    "slope_prob": 0.15, "slope_sd": (1e-5, 1e-3), "damped_prob": 0.5, "slope_half_life": (100.0, 1e5),
+    # The level starts as though it had run 200 steps from its target (a random walk is about
+    # 14 sds away from it at the start).
+    "start_age": 200,
+    # Observation: identity 55%, exp 25%, logistic 10%, softplus 10%. The maps' steepness comes
+    # from the span, the sd the level reaches 1000 steps from a fixed start: exp moves the log
+    # level by LogU(0.05, 1) per span (5% to 170%), around a size LogU(0.1, 1000); logistic and
+    # softplus bend over LogU(0.5, 4) spans, centred U(-1, 1) spans from the level. 30% of series
+    # get observation noise, sd LogU(0.05, 1).
+    "maps": {"identity": 0.55, "exp": 0.25, "logistic": 0.1, "softplus": 0.1}, "span_horizon": 1000,
+    "exp_spread": (0.05, 1.0), "steepness": (0.5, 4.0), "size": (0.1, 1000.0),
+    "observation_noise_prob": 0.3, "observation_noise": (0.05, 1.0),
 }
+
+# The noise model alone: one stationary regime, a fixed target, the identity map. Classical with
+# this prior draws the same models and series as the fitted econometric model did on its own.
+STATIONARY = {"noises": {"classical": 1.0}, "drifts": {"stationary": 1.0}, "regimes": {1: 1.0},
+              "trends": {"flat": 1.0}, "seasons": (1.0,), "slope_prob": 0.0, "maps": {"identity": 1.0},
+              "observation_noise_prob": 0.0}
 
 
 @dataclass(frozen=True)
@@ -153,24 +223,136 @@ def check(model: ClassicalModel) -> None:
         raise ValueError("Softmax.coefs needs one row per component")
 
 
-def is_valid(model: ClassicalModel) -> bool:
+@dataclass(frozen=True)
+class Fractional:
+    """Fractional noise of unit variance, ARFIMA(0, H - 1/2, 0); Hurst exponent in (0, 1) (0.5 is
+    white noise, above it long memory, below it anti-persistence)."""
+
+    hurst: float
+
+
+@dataclass(frozen=True)
+class Regime:
+    """How the level moves while this regime lasts: it closes ``reversion`` (kappa, in [0, 1]) of
+    the gap to its target each step (1: none of the past carries over; 0: a random walk), with
+    the noise times ``scale``, toward a target shifted by ``offset`` noise sds."""
+
+    reversion: float = 1.0
+    scale: float = 1.0
+    offset: float = 0.0
+
+
+@dataclass(frozen=True)
+class Slope:
+    """A slope added to the level each step, v_t = (1 - damping) v_{t-1} + sd eta_t (in noise sds)."""
+
+    sd: float = 0.0
+    damping: float = 0.0
+
+
+@dataclass(frozen=True)
+class Observation:
+    """y = g(z), z = (x - level) / scale + N(0, noise^2): identity (level + scale z), exp
+    (size exp(gain z)), logistic (1 / (1 + exp(-gain (z - centre)))) or softplus
+    (size log(1 + exp(gain (z - centre))))."""
+
+    map: str = "identity"
+    gain: float = 1.0
+    centre: float = 0.0
+    size: float = 1.0
+    noise: float = 0.0
+
+
+@dataclass(frozen=True)
+class Dynamics:
+    """A Classical model: the driving noise, its units (``level`` and ``scale``: the noise
+    model's own mean and sd), the regimes and how long each lasts (``dwell``, None for one
+    regime), the target's trend and seasonal shapes, the slope and the observation map."""
+
+    noise: ClassicalModel | Fractional
+    level: float
+    scale: float
+    regimes: tuple[Regime, ...] = (Regime(),)
+    dwell: Dwell | None = None
+    trend: Flat | Spline | RBFSpline = field(default_factory=Flat)
+    seasonals: tuple[Fourier, ...] = ()
+    slope: Slope = field(default_factory=Slope)
+    observation: Observation = field(default_factory=Observation)
+
+    @classmethod
+    def of(cls, noise: ClassicalModel) -> "Dynamics":
+        """The noise model's own series: one stationary regime, a fixed target, the identity map."""
+        check(noise)
+        mean, var = noise.moments()
+        return cls(noise, float(mean), float(np.sqrt(var)))
+
+    def __repr__(self):
+        noise = f"fGn(H={self.noise.hurst:.2f})" if isinstance(self.noise, Fractional) else repr(self.noise)
+        kappa = "/".join(f"{r.reversion:.2g}" for r in self.regimes)
+        extras = [type(self.trend).__name__] if not isinstance(self.trend, Flat) else []
+        extras += [f"{len(self.seasonals)} seasonal"] if self.seasonals else []
+        extras += ["slope"] if self.slope.sd else []
+        return f"Dynamics(kappa {kappa}, {self.observation.map}{''.join(', ' + e for e in extras)}; {noise})"
+
+
+# What a fractional row's noise-model columns hold in a table (never simulated).
+PLACEHOLDER = ClassicalModel((Component(1.0, 0.0, 1.0),))
+
+
+def is_valid(model) -> bool:
     try:
-        check(model)
+        check_dynamics(model) if isinstance(model, Dynamics) else check(model)
         return True
     except ValueError:
         return False
 
 
+@lru_cache(maxsize=4096)
+def check_dynamics(model: Dynamics) -> None:
+    """Raise ValueError unless every part of the model is well defined."""
+    if isinstance(model.noise, Fractional):
+        if not 0 < model.noise.hurst < 1:
+            raise ValueError(f"{model.noise}: need 0 < hurst < 1")
+    else:
+        check(model.noise)
+    k = len(model.regimes)
+    if not model.scale > 0 or not np.isfinite(model.level) or not 1 <= k:
+        raise ValueError(f"{model}: need scale > 0, a finite level and at least one regime")
+    for r in model.regimes:
+        if not 0 <= r.reversion <= 1 or not r.scale > 0:
+            raise ValueError(f"{r}: need 0 <= reversion <= 1 and scale > 0")
+    if k > 1:
+        if model.dwell is None:
+            raise ValueError("several regimes need a dwell")
+        model.dwell.check(k)
+    model.trend.check()
+    for f in model.seasonals:
+        f.check()
+    o = model.observation
+    if not model.slope.sd >= 0 or not 0 <= model.slope.damping <= 1:
+        raise ValueError(f"{model.slope}: need sd >= 0 and 0 <= damping <= 1")
+    if o.map not in D.MAPS or not o.gain > 0 or not o.size > 0 or not o.noise >= 0:
+        raise ValueError(f"{o}: need a map in {D.MAPS}, gain > 0, size > 0 and noise >= 0")
+
+
 class Classical(Generator):
-    """A random mixture autoregressive model per series, simulated past a burn-in. Params are a ``ClassicalModel``."""
+    """A random stochastic-dynamics model per series. Params are ``Dynamics``; a bare
+    ``ClassicalModel`` is accepted too and simulated as the noise model's own series."""
 
     name = "classical"
-    param_types = {c.__name__: c for c in (ClassicalModel, Component, *mx.TYPES, *shocks.TYPES, *shocks.JUMP_TYPES)}
+    param_types = {c.__name__: c for c in (Dynamics, Regime, Slope, Observation, Fractional, Dwell, Flat, Spline,
+                                           RBFSpline, Fourier, ClassicalModel, Component, *mx.TYPES, *shocks.TYPES,
+                                           *shocks.JUMP_TYPES)}
 
     def __init__(self, prior: dict | None = None):
         self.prior = {**PRIOR, **(prior or {})}
 
-    def sample_params(self, rng: np.random.Generator) -> ClassicalModel:
+    def sample_params(self, rng: np.random.Generator) -> Dynamics:
+        """The noise model first (as it was always drawn), then the dynamics around it."""
+        core = T.ClassicalTable.from_rows([self.sample_noise(rng)])
+        return D.sample_dynamics(core, rng, self.prior).row(0)
+
+    def sample_noise(self, rng: np.random.Generator) -> ClassicalModel:
         pr = self.prior
         k = int(rng.integers(1, pr["max_components"] + 1))
         components = tuple(self._component(rng, float(w)) for w in rng.dirichlet(np.full(k, pr["weights_concentration"])))
@@ -196,27 +378,31 @@ class Classical(Generator):
         return Component(weight, float(rng.normal(0, pr["intercept_scale"])),
                          float(np.exp(rng.uniform(*np.log(pr["noise_scale"])))), tuple(float(a) for a in ar))
 
-    def reference(self, params: ClassicalModel, length: int):
-        """The stationary mean and sd (ClassicalModel.moments)."""
-        mean, var = params.moments()
-        return np.full(length, float(mean)), np.full(length, float(np.sqrt(var)))
+    def reference(self, params, length: int):
+        """Level and spread per step: the latent's mean and sd under white noise and the
+        time-averaged regime (exact for one regime and white noise), through the map."""
+        return D.reference(self._table([params]), [length], self.prior)
 
-    def simulate(self, params: ClassicalModel, length: int, rng: np.random.Generator) -> np.ndarray:
-        """The model past its burn-in: a batch of one (table.py has the step loop)."""
-        check(params)
-        return T.simulate(T.ClassicalTable.from_rows([params]), [length], [rand.key(rng)], self.prior)
+    def simulate(self, params, length: int, rng: np.random.Generator) -> np.ndarray:
+        """A batch of one (dynamics.py has the step loop)."""
+        return D.simulate(self._table([params]), [length], [rand.key(rng)], self.prior)
 
-    # Batches: the same model, many rows at once (table.py).
-    def sample_table(self, n: int, rng: np.random.Generator) -> T.ClassicalTable:
-        return T.sample(n, rng, self.prior)
+    def _table(self, models) -> D.DynamicsTable:
+        models = [m if isinstance(m, Dynamics) else Dynamics.of(m) for m in models]
+        for m in models:
+            check_dynamics(m)
+        return D.DynamicsTable.from_rows(models)
+
+    # Batches: the same model, many rows at once (dynamics.py).
+    def sample_table(self, n: int, rng: np.random.Generator) -> D.DynamicsTable:
+        return D.sample(n, rng, self.prior)
 
     def simulate_table(self, table, lengths, keys) -> np.ndarray:
-        if not isinstance(table, T.ClassicalTable):
-            table = T.ClassicalTable.from_rows(table.rows())
-        return T.simulate(table, lengths, keys, self.prior)
+        if not isinstance(table, D.DynamicsTable):
+            table = self._table(table.rows())
+        return D.simulate(table, lengths, keys, self.prior)
 
     def reference_table(self, table, lengths):
-        if not isinstance(table, T.ClassicalTable):
-            table = T.ClassicalTable.from_rows(table.rows())
-        mean, var = table.moments()
-        return np.repeat(mean, lengths), np.repeat(np.sqrt(var), lengths)
+        if not isinstance(table, D.DynamicsTable):
+            table = self._table(table.rows())
+        return D.reference(table, lengths, self.prior)

@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from generators import REGISTRY, TSI, Classical, KernelSynth
+from generators.classical import STATIONARY
 from generators.augment import (STEPS, Aggregate, Augmented, AugmentedParams, Bound, Clip, Dropout, Flip, LevelShift,
                                 Missing, Mix, Quantize, RandomMissing, Reverse, Smooth, Spikes, Stretch, Stuck, Warp,
                                 running_quantile, running_reference, schema)
@@ -113,7 +114,7 @@ def test_unknown_prior_entry_is_refused():
 # What each step does
 
 def test_spikes_are_one_step_outliers_in_reference_sds():
-    s = run(Classical(), [S.SpikeSettings(0.05, 8.0, 1.0)], 30000, seed=2)
+    s = run(Classical(STATIONARY), [S.SpikeSettings(0.05, 8.0, 1.0)], 30000, seed=2)
     d = s.values - s.base.values
     hits = d != 0
     assert 0.03 < hits.mean() < 0.07 and np.all(d[hits] > 0)
@@ -241,7 +242,7 @@ def test_smooth():
 # References
 
 def test_references_match_long_series():
-    for gen, n in ((KernelSynth(), 4000), (Classical(), 20000)):
+    for gen, n in ((KernelSynth(), 4000), (Classical(STATIONARY), 20000)):  # stationary ones (dynamics: test_dynamics)
         for seed in range(4):
             s = gen.generate(n, seed)
             level, scale = gen.reference(s.params, n)

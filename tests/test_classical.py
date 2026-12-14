@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from generators.base import streams
-from generators.classical import (ARCH, GARCH, GJR, TGARCH, Classical, ClassicalModel, Component, Constant,
+from generators.classical import (STATIONARY, ARCH, GARCH, GJR, TGARCH, Classical, ClassicalModel, Component, Constant,
                                   Independent, Segments, Softmax, StochVol, is_valid, pacf_to_ar)
 from generators.shocks import abs_moment, innovations
 
@@ -61,11 +61,11 @@ def test_any_gate_is_stable():
 
 
 def test_sampled_series_stay_bounded():
-    """Sampled series stay near their mean, in units of their exact standard deviation."""
-    gen = Classical()
+    """Sampled noise models stay near their mean, in units of their exact standard deviation."""
+    gen = Classical(STATIONARY)
     for i in range(400):
         s = gen.generate(2048, (7, i))
-        mean, var = s.params.moments()
+        mean, var = s.params.noise.moments()
         assert np.abs(s.values - mean).max() < 100 * np.sqrt(var)
 
 

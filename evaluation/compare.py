@@ -2,6 +2,9 @@
 
     python -m evaluation.compare kernel_synth [--plot]        # fev tasks a stationary GP can model
     python -m evaluation.compare classical --corpus econ [--plot]   # stationary economic series
+
+The econ corpus holds series already made stationary (growth rates, returns), so Classical is
+compared there as its noise model alone (generators.classical.STATIONARY).
 """
 
 import collections
@@ -12,6 +15,7 @@ from pathlib import Path
 import numpy as np
 
 from generators import REGISTRY
+from generators.classical import STATIONARY
 
 from . import econ, fev
 from .features import features, report
@@ -21,7 +25,7 @@ CORPORA = {"fev": (fev.load, {}), "econ": (econ.load, {"keys": ECON_KEYS, "atoms
 
 
 def main(name, corpus="fev", plot=False):
-    gen = REGISTRY[name]()
+    gen = REGISTRY[name](STATIONARY) if (name, corpus) == ("classical", "econ") else REGISTRY[name]()
     load, target_args = CORPORA[corpus]
     data, w = load()
     target = Target(data, w, **target_args)

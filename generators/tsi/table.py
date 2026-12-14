@@ -82,6 +82,54 @@ TRENDS = ("flat", "spline", "rbf")
 
 
 @dataclass(frozen=True)
+class TrendTable(ArrayTable):
+    """The trends of n series (components.Flat, Spline or RBFSpline): TSI's own, and Classical's
+    moving target."""
+
+    kind: np.ndarray        # (n,) int: FLAT, SPLINE or RBF
+    gap_mean: np.ndarray
+    slope_sd: np.ndarray
+    width: np.ndarray       # the RBF's smoothing sd (0 for the others)
+    gap_spread: np.ndarray
+    seed: np.ndarray        # (n,) int, the knots' seed
+
+    def row(self, i: int):
+        if self.kind[i] == FLAT:
+            return C.Flat()
+        if self.kind[i] == SPLINE:
+            return C.Spline(float(self.gap_mean[i]), float(self.slope_sd[i]), int(self.seed[i]), float(self.gap_spread[i]))
+        return C.RBFSpline(float(self.gap_mean[i]), float(self.slope_sd[i]), float(self.width[i]), int(self.seed[i]),
+                           float(self.gap_spread[i]))
+
+    @classmethod
+    def from_rows(cls, trends) -> "TrendTable":
+        n = len(trends)
+        t = cls(np.zeros(n, np.int64), *(np.zeros(n) for _ in range(4)), np.zeros(n, np.int64))
+        for i, tr in enumerate(trends):
+            t.kind[i] = [C.Flat, C.Spline, C.RBFSpline].index(type(tr))
+            if not isinstance(tr, C.Flat):
+                t.gap_mean[i], t.slope_sd[i], t.gap_spread[i], t.seed[i] = tr.gap_mean, tr.slope_sd, tr.gap_spread, tr.seed
+                t.width[i] = getattr(tr, "width", 0.0)
+        return t
+
+    def arrays(self) -> tuple:
+        """The tuple ``trend`` below reads."""
+        return self.kind, self.gap_mean, self.slope_sd, self.width, self.gap_spread, self.seed.astype(np.uint64)
+
+
+def sample_trends(n: int, rng: np.random.Generator, pr: dict) -> TrendTable:
+    """n trends as TSI draws them (pr["trends"] picks flat, spline or rbf)."""
+    kind = np.array([TRENDS.index(k) for k in pr["trends"]])[pick(rng, pr["trends"], n)]
+    gap_mean = pr["gap_horizon"] / log_uniform(rng, pr["gap_rate"], n)
+    slope_sd = log_uniform(rng, pr["movement"], n) / log_uniform(rng, pr["slope_scale"], n)
+    width = rng.uniform(*pr["rbf_width"], n) * gap_mean
+    seed = rng.integers(2**63, size=n)
+    flat = kind == FLAT
+    return TrendTable(kind, np.where(flat, 0.0, gap_mean), np.where(flat, 0.0, slope_sd), np.where(kind == RBF, width, 0.0),
+                      np.where(flat, 0.0, pr["gap_spread"]), np.where(flat, 0, seed))
+
+
+@dataclass(frozen=True)
 class TSITable(ArrayTable):
     trend: np.ndarray        # (n,) int: FLAT, SPLINE or RBF
     gap_mean: np.ndarray
@@ -131,15 +179,8 @@ class TSITable(ArrayTable):
 
 def sample(n: int, rng: np.random.Generator, pr: dict, log_trend_max: float) -> TSITable:
     """n models from the prior, drawn as TSI.sample_params draws one."""
-    trend = np.array([TRENDS.index(k) for k in pr["trends"]])[pick(rng, pr["trends"], n)]
-    gap_mean = pr["gap_horizon"] / log_uniform(rng, pr["gap_rate"], n)
-    slope_sd = log_uniform(rng, pr["movement"], n) / log_uniform(rng, pr["slope_scale"], n)
-    width = rng.uniform(*pr["rbf_width"], n) * gap_mean
-    seed = rng.integers(2**63, size=n)
-    flat = trend == FLAT
-    gap_mean, slope_sd = np.where(flat, 0.0, gap_mean), np.where(flat, 0.0, slope_sd)
-    width, seed = np.where(trend == RBF, width, 0.0), np.where(flat, 0, seed)
-    spread = np.where(flat, 0.0, pr["gap_spread"])
+    tr = sample_trends(n, rng, pr)
+    trend, gap_mean, slope_sd, width, spread, seed = tr.kind, tr.gap_mean, tr.slope_sd, tr.width, tr.gap_spread, tr.seed
 
     lo, M = pr["seasonals"]
     count = rng.integers(lo, M + 1, n)
@@ -208,12 +249,12 @@ def _reference(level, scale, trend, i, model, spread):
 def _references(level, scale, starts, model, spread):
     for i in prange(starts.size - 1):
         a, b = starts[i], starts[i + 1]
-        _reference(level[a:b], scale[a:b], _trend(i, b - a, model), i, model, spread)
+        _reference(level[a:b], scale[a:b], trend(i, b - a, model), i, model, spread)
 
 
 @njit(cache=True)
-def _trend(i, n, model):
-    """T(0..n-1) of row i."""
+def trend(i, n, model):
+    """T(0..n-1) of row i (model: TrendTable.arrays(), or a tuple starting with the same six)."""
     kind, gap_mean, slope_sd, width, spread, seed = model[0][i], model[1][i], model[2][i], model[3][i], model[4][i], model[5][i]
     t = np.arange(n) * 1.0
     if kind == FLAT or n == 0:
@@ -228,7 +269,7 @@ def _simulate(out, level_out, scale_out, starts, keys, model, shapes, sh, spread
     _, _, _, _, _, _, sd, ar, level, scale, log_amplitude = model
     for i in prange(keys.size):
         n = starts[i + 1] - starts[i]
-        x = _trend(i, n, model)
+        x = trend(i, n, model)
         _reference(level_out[starts[i]:starts[i + 1]], scale_out[starts[i]:starts[i + 1]], x, i, model, spread)
         t = np.arange(n) * 1.0
         for m in range(shapes[0][i]):
