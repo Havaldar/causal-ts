@@ -5,23 +5,26 @@ At each step t the chain first decides whether to leave its state, then where to
     leave:   P(leave) = h_t = sigmoid(logit h_i(tau) + hazard drift_t + mobility_t)
     where:   P(j | leave) proportional to w_t(i -> j), j != i
 
+  - The matrix comes from a family (families.py): monotone in distance, asymmetric, mean
+    reverting (Rouwenhorst or Tauchen), birth-death, embeddable e^{Q dt} with an absorbing state,
+    lifecycle (upper-Hessenberg with churn), degradation (upper-triangular, absorbing or repaired),
+    reversible gravity, periodic, circulant or nominal. Each builds a stochastic matrix P; the chain
+    goes from i to j with log-weight log P_ij (zeros never happen, a row of zeros is absorbing),
+    and families that set their diagonal set how long states last too.
   - h_i(tau) is the hazard of state i's dwell law after tau steps in it (geometric, Weibull or
     Lomax, with a mean of its own per state), so how long a state lasts is drawn from its own,
     possibly heavy-tailed, distribution (a semi-Markov chain) and not the geometric one a Markov
-    chain implies. Machines run for hours and fault for minutes.
-  - Ordered states (``Ordinal``): a move of d levels up has log-weight -e^{-x_t} (u_1 + ... + u_d)
-    and d levels down -e^{x_t} (v_1 + ... + v_d), with every increment u_k, v_k >= 0. So any
-    decreasing profile is possible, up and down have their own, and the user's rule holds by
-    construction at every step whatever else is going on: P(i -> j) is non-increasing in |i - j|
-    on each side. Staying counts as distance 0: h_t is capped so staying is never less likely
-    than any single move. x_t is a push up (> 0) or down (< 0) that tilts both profiles at once:
-    a pull toward a home level, momentum, the season, feedback and events add to it.
-  - Unordered states (``Nominal``): log w = -cost_ij + attraction_j(t) (season, feedback, events)
-    + a habit bonus for repeating the last move made out of i (so routines recur), where costs
-    are random and some transitions rare. The current state's attraction also lowers the logit
-    of leaving it, so an attractive state holds the chain as well as drawing it in.
-  - The matrix drifts: every increment, cost and the hazard move as slow Ornstein-Uhlenbeck
-    processes in logs, so the transitions change over time and stay monotone.
+    chain implies. With geometric dwells of mean 1 / (1 - P_ii) the chain is P itself.
+  - The extras move the matrix over time: log w_t(i -> j) = log P_ij + drift_ij(t) + x_t sign(j - i)
+    + attraction_j(t) + a habit bonus for repeating the last move made out of i.
+    Ordered states take a push x_t up (> 0) or down (< 0): a pull toward a home level, momentum,
+    the season, feedback and events add to it. Unordered states take attraction toward each
+    state instead (season, feedback, events), and the current state's attraction also lowers the
+    logit of leaving it, so an attractive state holds the chain as well as drawing it in.
+    drift_ij is a slow Ornstein-Uhlenbeck process per move, and the hazard drifts too.
+  - For the monotone families the rule P(i -> j) non-increasing in |i - j| on each side holds at
+    every step whatever the extras do (the weights are made monotone outward from i, and h_t is
+    capped so staying is never less likely than any single move).
   - mobility_t raises or lowers the chance of leaving: the season, the size of the numeric
     series' last deviation (feedback) and the size of its last jump (events).
 
@@ -57,6 +60,8 @@ from ..base import Generator, Seed, Series, streams
 from ..tsi.components import Fourier
 from ..tsi.generator import PRIOR as TSI_PRIOR
 from . import table as T
+from .families import FAMILIES
+from .families import PRIOR as FAMILY_PRIOR
 from .schemas import SCHEMAS, Schema
 
 LAWS = ("geometric", "weibull", "lomax")
@@ -81,19 +86,14 @@ PRIOR = {
     # Dwell: geometric 30% (a Markov chain), Weibull 35% (shape U(0.4, 0.9)), Lomax 35% (tail
     # index U(1.3, 3): finite mean, infinite variance below 2). Mean dwell LogU(5, 500) steps,
     # times the schema's dwell (or LogU(0.3, 3) for generic states), times LogU(0.6, 1.6) per
-    # state; at least 1.5 steps.
+    # state; at least 1.5 steps. For a family that sets its diagonal (families.py) the per-state
+    # part is the family's instead: mean dwell proportional to 1 / (1 - P_ii), at least 1 step.
     "dwell_laws": {"geometric": 0.3, "weibull": 0.35, "lomax": 0.35},
     "dwell_mean": (5.0, 500.0), "dwell_jitter": (0.6, 1.6), "generic_dwell": (0.3, 3.0),
     "weibull_shape": (0.4, 0.9), "lomax_shape": (1.3, 3.0),
-    # Ordered moves: increments LogU(0.2, 4) each, so profiles of every decreasing shape.
-    # 75% of the time down = up times exp(N(0, 0.3)) per increment (close, which keeps the
-    # chain from piling up at one end); 25% drawn independently. A pull toward a home level
-    # U(0, K - 1): 70% of series, strength U(0, 2) at an edge.
-    "increment": (0.2, 4.0), "symmetric_prob": 0.75, "asymmetry_sd": 0.3,
+    # The matrix: its family and the family's settings are in families.PRIOR. Ordered series
+    # take a pull toward a home level U(0, K - 1): 70% of them, strength U(0, 2) at an edge.
     "pull_prob": 0.7, "pull": (0.0, 2.0),
-    # Unordered moves: costs LogU(0.1, 3); each transition is rare (cost U(5, 8)) with
-    # probability 0.2, keeping at least one common way out of every state.
-    "cost": (0.1, 3.0), "rare_prob": 0.2, "rare_cost": (5.0, 8.0),
     # Drift: 75% of series, sd U(0.3, 1.2) in logs (the matrix changes visibly), half-life
     # LogU(30, 1000) steps.
     "drift_prob": 0.75, "drift_sd": (0.3, 1.2), "drift_half_life": (30.0, 1000.0),
@@ -153,38 +153,45 @@ class Dwell:
 
 
 @dataclass(frozen=True)
-class Ordinal:
-    """Ordered states: a move of d up has log-weight -e^{-x} (up[0] + ... + up[d-1]), d down
-    -e^{x} (down[0] + ... + down[d-1]); increments >= 0, so non-increasing in distance on each
-    side. ``pull`` pushes toward the level ``home`` (x = pull at an edge)."""
+class Moves:
+    """Where the chain goes when it leaves: ``weights[i][j]`` >= 0 for moving from i to j (the
+    diagonal is unused; 0: never; a row of zeros: i is absorbing), from the matrix family
+    ``family``. Ordered families take a ``pull`` toward the level ``home`` (a push of ``pull``
+    at an edge)."""
 
-    up: tuple[float, ...]
-    down: tuple[float, ...]
+    family: str
+    weights: tuple[tuple[float, ...], ...]
     pull: float = 0.0
     home: float = 0.0
 
-    def check(self, k):
-        if len(self.up) != k - 1 or len(self.down) != k - 1 or min(self.up + self.down) < 0:
-            raise ValueError(f"{self}: need {k - 1} non-negative increments each way")
-        if not (self.pull >= 0 and 0 <= self.home <= k - 1):
-            raise ValueError(f"{self}: need pull >= 0 and home in [0, {k - 1}]")
+    @property
+    def ordered(self) -> bool:
+        return FAMILIES[self.family].ordered
 
-
-@dataclass(frozen=True)
-class Nominal:
-    """Unordered states: log-weight -costs[i][j] of moving from i to j (the diagonal is unused)."""
-
-    costs: tuple[tuple[float, ...], ...]
+    @property
+    def monotone(self) -> bool:
+        return FAMILIES[self.family].monotone
 
     def check(self, k):
-        if len(self.costs) != k or any(len(r) != k or min(r) < 0 for r in self.costs):
-            raise ValueError(f"{self}: need a {k} x {k} matrix of costs >= 0")
+        if self.family not in FAMILIES:
+            raise ValueError(f"family must be one of {tuple(FAMILIES)}, got {self.family}")
+        w = np.asarray(self.weights, float)
+        if w.shape != (k, k) or not np.all(np.isfinite(w)) or w.min() < 0:
+            raise ValueError(f"{self.family}: need a {k} x {k} matrix of weights >= 0")
+        if not (self.pull >= 0 and 0 <= self.home <= k - 1) or (self.pull and not self.ordered):
+            raise ValueError(f"{self}: need pull >= 0 (ordered families only) and home in [0, {k - 1}]")
+
+    def matrix(self) -> np.ndarray:
+        """Where to go from each state, rows normalised (zero rows: absorbing)."""
+        w = np.asarray(self.weights, float) * (1 - np.eye(len(self.weights)))
+        total = w.sum(axis=1, keepdims=True)
+        return np.divide(w, total, out=np.zeros_like(w), where=total > 0)
 
 
 @dataclass(frozen=True)
 class Drift:
-    """The increments or costs, and the hazard, each times exp(sd * an OU process of unit
-    variance and this half-life): the transition matrix changes over time. sd = 0: fixed."""
+    """Every move's weight, and the hazard, each times exp(sd * an OU process of unit variance
+    and this half-life): the transition matrix changes over time. sd = 0: fixed."""
 
     sd: float = 0.0
     half_life: float = 100.0
@@ -275,7 +282,7 @@ class CategoricalModel:
     """One categorical series and the numeric series it drives (see the module docstring)."""
 
     labels: tuple[str, ...]
-    moves: Ordinal | Nominal
+    moves: Moves
     dwell: Dwell
     numeric: Numeric
     domain: str = "generic"
@@ -292,7 +299,7 @@ class CategoricalModel:
 
     @property
     def ordered(self) -> bool:
-        return isinstance(self.moves, Ordinal)
+        return self.moves.ordered
 
     def check(self) -> None:
         """Raise ValueError unless the model is well defined. Everything is bounded (the effect
@@ -317,7 +324,7 @@ class CategoricalModel:
 
     def __repr__(self):
         kind = "ordered" if self.ordered else "unordered"
-        extras = [self.dwell.law]
+        extras = [self.moves.family, self.dwell.law]
         extras += ["drift"] * bool(self.drift.sd) + ["season"] * bool(self.seasons) + ["momentum"] * bool(self.momentum.strength)
         extras += ["feedback"] * self.feedback.on + ["events"] * self.events.on
         name = self.domain if self.naming == "meaningful" else f"{self.domain}, {self.naming} names"
@@ -362,28 +369,28 @@ def _pick(w, u):
 
 
 @njit(cache=True)
-def _ordinal_logw(s, x, up, down, logw):
-    """Log-weights of moving from s: -e^{-x} (up[0] + ... + up[d-1]) for d levels up, -e^{x}
-    (down[0] + ... + down[d-1]) for d down. Non-increasing in d on each side for increments >= 0."""
-    cum = 0.0
-    for j in range(s + 1, logw.size):
-        cum += up[j - s - 1]
-        logw[j] = -math.exp(-x) * cum
-    cum = 0.0
-    for j in range(s - 1, -1, -1):
-        cum += down[s - j - 1]
-        logw[j] = -math.exp(x) * cum
+def _monotone(s, logw):
+    """Make the log-weights out of s non-increasing in distance on each side (each one at most the
+    one nearer s), which keeps the monotone families monotone whatever the extras add."""
+    for j in range(s + 2, logw.size):
+        logw[j] = min(logw[j], logw[j - 1])
+    for j in range(s - 2, -1, -1):
+        logw[j] = min(logw[j], logw[j + 1])
 
 
 @njit(cache=True)
 def _weights(s, logw, w):
-    """w proportional to exp(logw) over j != s, the largest 1; w[s] = 0."""
+    """w proportional to exp(logw) over j != s, the largest 1; w[s] = 0. Returns the sum of w, 0
+    when there is nowhere to go (every log-weight -inf: an absorbing state)."""
     top = -np.inf
     for j in range(w.size):
         if j != s and logw[j] > top:
             top = logw[j]
+    total = 0.0
     for j in range(w.size):
-        w[j] = 0.0 if j == s else math.exp(logw[j] - top)
+        w[j] = 0.0 if j == s or top == -np.inf else math.exp(logw[j] - top)
+        total += w[j]
+    return total
 
 
 @njit(cache=True)
@@ -399,131 +406,17 @@ class Categorical(Generator):
     ``states`` and ``labels``) and ``generate_frame`` adds state and label columns."""
 
     name = "categorical"
-    param_types = {c.__name__: c for c in (CategoricalModel, Ordinal, Nominal, Dwell, Drift, Season, Momentum, Link,
+    param_types = {c.__name__: c for c in (CategoricalModel, Moves, Dwell, Drift, Season, Momentum, Link,
                                            Effect, Numeric, Fourier, *shocks.TYPES, *shocks.JUMP_TYPES)}
 
     def __init__(self, prior: dict | None = None, schemas: tuple[Schema, ...] = SCHEMAS):
-        self.prior = {**PRIOR, **(prior or {})}
+        self.prior = {**PRIOR, **FAMILY_PRIOR, **(prior or {})}
         self.schemas = schemas
 
-    # Sampling
+    # Sampling: the table's sampler (table.py), for a table of one row.
 
     def sample_params(self, rng: np.random.Generator) -> CategoricalModel:
-        pr = self.prior
-        if self.schemas and rng.random() < pr["schema_prob"]:
-            schema = self.schemas[int(rng.integers(len(self.schemas)))]
-            labels, effects, dwell_rel = self._from_schema(rng, schema)
-            naming, domain, ordered = shocks.pick(rng, pr["naming"]), schema.domain, schema.ordered
-        else:
-            schema, domain, naming = None, "generic", "neutral"
-            k = int(rng.integers(pr["generic_states"][0], pr["generic_states"][1] + 1))
-            ordered = bool(rng.random() < pr["generic_ordered"])
-            labels, effects, dwell_rel = self._generic(rng, k, ordered)
-        k = len(labels)
-        if naming == "neutral":
-            labels = tuple(chr(65 + i) for i in rng.permutation(k))
-        elif naming == "shuffled":
-            labels = tuple(labels[i] for i in _derangement(rng, k))
-
-        law = shocks.pick(rng, pr["dwell_laws"])
-        shape = 1.0 if law == "geometric" else float(rng.uniform(*pr[f"{law}_shape"]))
-        base = _log_uniform(rng, pr["dwell_mean"])
-        means = tuple(float(max(1.5, base * d * _log_uniform(rng, pr["dwell_jitter"]))) for d in dwell_rel)
-        dwell = Dwell(law, means, shape)
-
-        moves = self._ordinal(rng, k) if ordered else self._nominal(rng, k)
-        drift = Drift()
-        if rng.random() < pr["drift_prob"]:
-            drift = Drift(float(rng.uniform(*pr["drift_sd"])), _log_uniform(rng, pr["drift_half_life"]))
-
-        n_seasons = _count(rng, pr["seasons"], 1 if schema is not None and schema.seasonal else 0)
-        periods = schema.periods if schema is not None and schema.periods else pr["periods"]
-        seasons = tuple(self._season(rng, periods, k, ordered) for _ in range(n_seasons))
-
-        momentum = Momentum()
-        if rng.random() < pr["momentum_prob"]:
-            momentum = (Momentum(float(rng.uniform(*pr["momentum"])), _log_uniform(rng, pr["memory"])) if ordered
-                        else Momentum(float(rng.uniform(*pr["habit"]))))
-
-        feedback = Link()
-        if rng.random() < pr["feedback_prob"]:
-            feedback = Link(float(rng.normal(0, pr["feedback_push"])) if ordered else 0.0,
-                            float(rng.uniform(*pr["feedback_mobility"])),
-                            () if ordered else _normals(rng, pr["feedback_attraction"], k))
-
-        numeric = self._numeric(rng, effects)
-        events = Link()
-        if not isinstance(numeric.jumps, shocks.NoJumps) and rng.random() < pr["event_prob"]:
-            push = float(rng.uniform(*pr["event_push"]) * rng.choice([-1, 1])) if ordered else 0.0
-            events = Link(push, float(rng.uniform(*pr["event_mobility"])),
-                          () if ordered else _normals(rng, pr["event_attraction"], k))
-        return CategoricalModel(labels, moves, dwell, numeric, domain, naming, drift, seasons, momentum, feedback, events)
-
-    def _from_schema(self, rng, schema: Schema):
-        pr = self.prior
-        level = np.asarray(schema.level) * _log_uniform(rng, pr["effect_size"])
-        level = level + rng.normal(0, pr["effect_jitter"], level.size)
-        if schema.ordered:  # keep the schema's order
-            level = np.sort(level) if schema.level[-1] >= schema.level[0] else np.sort(level)[::-1]
-        noise = np.asarray(schema.noise) * np.exp(rng.uniform(*np.log(pr["noise_jitter"]), level.size))
-        return schema.labels, self._effects(rng, level, noise), schema.dwell
-
-    def _generic(self, rng, k, ordered):
-        pr = self.prior
-        level = rng.normal(0, pr["generic_level_sd"], k)
-        if ordered:
-            level = np.sort(level) if rng.random() < 0.5 else np.sort(level)[::-1]
-        noise = np.exp(rng.uniform(*np.log(pr["generic_noise"]), k))
-        dwell = tuple(float(d) for d in np.exp(rng.uniform(*np.log(pr["generic_dwell"]), k)))
-        return tuple(f"state_{i}" for i in range(k)), self._effects(rng, level, noise), dwell
-
-    def _effects(self, rng, level, noise):
-        pr = self.prior
-        base = _log_uniform(rng, pr["effect_half_life"])
-        half = base * np.exp(rng.uniform(*np.log(pr["half_life_jitter"]), len(level)))
-        return tuple(Effect(float(a), float(b), float(c)) for a, b, c in zip(level, noise, half))
-
-    def _ordinal(self, rng, k):
-        pr = self.prior
-        up = np.exp(rng.uniform(*np.log(pr["increment"]), k - 1))
-        if rng.random() < pr["symmetric_prob"]:
-            down = up * np.exp(rng.normal(0, pr["asymmetry_sd"], k - 1))
-        else:
-            down = np.exp(rng.uniform(*np.log(pr["increment"]), k - 1))
-        pull, home = 0.0, 0.0
-        if rng.random() < pr["pull_prob"]:
-            pull, home = float(rng.uniform(*pr["pull"])), float(rng.uniform(0, k - 1))
-        return Ordinal(tuple(float(x) for x in up), tuple(float(x) for x in down), pull, home)
-
-    def _nominal(self, rng, k):
-        pr = self.prior
-        costs = np.exp(rng.uniform(*np.log(pr["cost"]), (k, k)))
-        rare = rng.random((k, k)) < pr["rare_prob"]
-        costs = np.where(rare, rng.uniform(*pr["rare_cost"], (k, k)), costs)
-        np.fill_diagonal(costs, 0.0)
-        others = ~np.eye(k, dtype=bool)
-        for i in np.flatnonzero((rare | ~others).all(axis=1)):  # at least one common way out
-            costs[i, np.argmin(np.where(others[i], costs[i], np.inf))] = pr["cost"][1]
-        return Nominal(tuple(tuple(float(c) for c in row) for row in costs.tolist()))
-
-    def _season(self, rng, periods, k, ordered):
-        pr = self.prior
-        shape = _fourier(rng, pr, periods[int(rng.integers(len(periods)))], 1.0)
-        return Season(shape, float(rng.normal(0, pr["season_push"])) if ordered else 0.0,
-                      float(rng.normal(0, pr["season_mobility"])),
-                      () if ordered else _normals(rng, pr["season_attraction"], k))
-
-    def _numeric(self, rng, effects):
-        pr = self.prior
-        innovation = shocks.pick(rng, pr["innovations"])
-        t_df = float(rng.uniform(*pr["t_df"])) if innovation == "t" else 0.0
-        volatility = shocks.sample(rng, pr)
-        ar = float(rng.uniform(*pr["ar"])) if rng.random() < pr["ar_prob"] else 0.0
-        seasonals = tuple(_fourier(rng, pr, pr["periods"][int(rng.integers(len(pr["periods"])))], _log_uniform(rng, pr["amplitude"]))
-                          for _ in range(_count(rng, pr["numeric_seasons"], 0)))
-        level, scale = float(rng.uniform(*pr["level"])), _log_uniform(rng, pr["scale"])
-        jumps = shocks.sample_jumps(rng, pr)
-        return Numeric(effects, seasonals, innovation, t_df, volatility, ar, jumps, level, scale)
+        return self.sample_table(1, rng).row(0)
 
     # Simulation
 
@@ -587,26 +480,3 @@ def _derangement(rng, k):
         perm = rng.permutation(k)
         if np.all(perm != np.arange(k)):
             return perm
-
-
-def _count(rng, probs, minimum):
-    return max(minimum, int(np.searchsorted(np.cumsum(probs), rng.random() * sum(probs), side="right")))
-
-
-def _fourier(rng, pr, centre, amplitude):
-    """A random periodic shape as TSI's: period near centre, harmonics with decaying coefficients."""
-    period = float(centre * np.exp(rng.normal(0.0, pr["period_jitter"])))
-    kk = np.arange(1, max(1, min(pr["max_harmonics"], int(period // 2))) + 1)
-    sd = kk ** -rng.uniform(*pr["harmonic_decay"])
-    cos, sin = rng.normal(0.0, sd), rng.normal(0.0, sd)
-    norm = amplitude / np.sqrt(np.sum(cos ** 2) + np.sum(sin ** 2))
-    return Fourier(period, tuple(float(x) for x in cos * norm), tuple(float(x) for x in sin * norm))
-
-
-def _normals(rng, sd, k):
-    x = rng.normal(0, sd, k)
-    return tuple(float(v) for v in x - x.mean())
-
-
-def _log_uniform(rng, bounds) -> float:
-    return float(np.exp(rng.uniform(*np.log(bounds))))

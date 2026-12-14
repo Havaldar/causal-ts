@@ -4,13 +4,16 @@ with its params as arrays padded to K states, and its step loop compiled for a w
 
 Two things make the loop cheap without changing the model:
 
-  - The drifting increments or costs are OU processes, but the chain only reads a few of them at
-    a step (the ones out of its current state, and only when it might leave). Each is kept
+  - The drifting move weights are OU processes, but the chain only reads a few of them at a step
+    (the ones out of its current state, and only when it might leave). Each is kept
     lazily: when read Δ steps after its last read it moves to a^Δ x + sqrt(1 - a^{2Δ}) z, which
     is exactly the OU process seen at those steps.
-  - Staying is decided before the move weights are worked out: the cap on leaving (ordered
-    states) only ever lowers the chance, so a step whose uniform already says "stay" needs no
+  - Staying is decided before the move weights are worked out: the cap on leaving (monotone
+    families) only ever lowers the chance, so a step whose uniform already says "stay" needs no
     weights.
+
+The matrix families (families.py) build each row's matrix when it is sampled, so the loop reads
+one weight matrix whatever the family.
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ from .. import rand
 from .. import shock_table as st
 from ..table import ArrayTable, log_uniform, offsets, pick
 from ..tsi.table import FourierTable, sample_shapes, shape
+from . import families as F
 from . import generator as G
 
 CHAIN, DRIFT = 4, 5  # stream salts (shock_table uses 1-3)
@@ -41,11 +45,10 @@ class CategoricalTable(ArrayTable):
     law: np.ndarray           # (n,) int, an index into generator.LAWS
     dwell_mean: np.ndarray    # (n, K)
     dwell_shape: np.ndarray
-    up: np.ndarray            # (n, K - 1), ordered states' increments
-    down: np.ndarray
+    family: np.ndarray        # (n,) int, an index into families.NAMES
+    weights: np.ndarray       # (n, K, K): where to go from each state (0: never)
     pull: np.ndarray
     home: np.ndarray
-    costs: np.ndarray         # (n, K, K), unordered states' costs
     drift_sd: np.ndarray
     drift_half_life: np.ndarray
     seasons: FourierTable     # the transitions' seasonal shapes (unit amplitude)
@@ -80,10 +83,8 @@ class CategoricalTable(ArrayTable):
         def attraction(a):
             return () if ordered else floats(a[:k])
 
-        if ordered:
-            moves = G.Ordinal(floats(self.up[i, :k - 1]), floats(self.down[i, :k - 1]), float(self.pull[i]), float(self.home[i]))
-        else:
-            moves = G.Nominal(tuple(floats(r[:k]) for r in self.costs[i, :k]))
+        moves = G.Moves(F.NAMES[self.family[i]], tuple(floats(r[:k]) for r in self.weights[i, :k]),
+                        float(self.pull[i]), float(self.home[i]))
         dwell = G.Dwell(G.LAWS[self.law[i]], floats(self.dwell_mean[i, :k]), float(self.dwell_shape[i]))
         seasons = tuple(G.Season(f, float(self.season_push[i, m]), float(self.season_mobility[i, m]),
                                  attraction(self.season_attraction[i, m])) for m, f in enumerate(self.seasons.row(i)))
@@ -116,8 +117,8 @@ class CategoricalTable(ArrayTable):
             return out
 
         t = cls(objects([m.labels for m in models]), objects([m.domain for m in models]), objects([m.naming for m in models]),
-                zeros(dtype=bool), zeros(dtype=np.int64), zeros(dtype=np.int64), zeros(K), zeros(), zeros(K - 1),
-                zeros(K - 1), zeros(), zeros(), zeros(K, K), zeros(), zeros(),
+                zeros(dtype=bool), zeros(dtype=np.int64), zeros(dtype=np.int64), zeros(K), zeros(), zeros(dtype=np.int64),
+                zeros(K, K), zeros(), zeros(), zeros(), zeros(),
                 FourierTable.from_rows([tuple(s.shape for s in m.seasons) for m in models]), zeros(M), zeros(M), zeros(M, K),
                 zeros(), zeros(), zeros(dtype=bool), zeros(), zeros(), zeros(K), zeros(dtype=bool), zeros(), zeros(), zeros(K),
                 zeros(K), zeros(K), zeros(K), FourierTable.from_rows([m.numeric.seasonals for m in models]), zeros(),
@@ -127,10 +128,8 @@ class CategoricalTable(ArrayTable):
             k = m.n_states
             t.ordered[i], t.states[i], t.law[i] = m.ordered, k, G.LAWS.index(m.dwell.law)
             t.dwell_mean[i, :k], t.dwell_shape[i] = m.dwell.means, m.dwell.shape
-            if m.ordered:
-                t.up[i, :k - 1], t.down[i, :k - 1], t.pull[i], t.home[i] = m.moves.up, m.moves.down, m.moves.pull, m.moves.home
-            else:
-                t.costs[i, :k, :k] = m.moves.costs
+            t.family[i], t.weights[i, :k, :k] = F.NAMES.index(m.moves.family), m.moves.weights
+            t.pull[i], t.home[i] = m.moves.pull, m.moves.home
             t.drift_sd[i], t.drift_half_life[i] = m.drift.sd, m.drift.half_life
             for j, s in enumerate(m.seasons):
                 t.season_push[i, j], t.season_mobility[i, j] = s.push, s.mobility
@@ -211,33 +210,41 @@ def sample(n: int, rng: np.random.Generator, pr: dict, schemas) -> CategoricalTa
             names = tuple(names[j] for j in G._derangement(rng, k[i]))
         labels[i] = names
 
-    # Dwell.
-    law = np.array([G.LAWS.index(x) for x in pr["dwell_laws"]])[pick(rng, pr["dwell_laws"], n)]
-    shape_ = np.select([law == 1, law == 2], [rng.uniform(*pr["weibull_shape"], n), rng.uniform(*pr["lomax_shape"], n)], 1.0)
-    means = np.maximum(1.5, log_uniform(rng, pr["dwell_mean"], n)[:, None] * dwell_rel * log_uniform(rng, pr["dwell_jitter"], (n, K)))
+    # The matrix: a family per row (ordered series from the ordered families), each row's built by
+    # its family. ``exact`` rows are the family's matrix as drawn: no extras, and dwells below.
+    def families(table):
+        return np.array([F.NAMES.index(x) for x in table])[pick(rng, table, n)]
 
-    # Ordered moves.
-    steps = (np.arange(K - 1)[None, :] < (k - 1)[:, None]) & ordered[:, None]
-    up = log_uniform(rng, pr["increment"], (n, K - 1))
-    down = np.where((rng.random(n) < pr["symmetric_prob"])[:, None], up * np.exp(rng.normal(0, pr["asymmetry_sd"], (n, K - 1))),
-                    log_uniform(rng, pr["increment"], (n, K - 1)))
-    pulled = (rng.random(n) < pr["pull_prob"]) & ordered
+    family = np.where(ordered, families(pr["ordered_families"]), families(pr["unordered_families"]))
+    own_diagonal = np.array([f.exact for f in F.FAMILIES.values()])[family]
+    exact = own_diagonal & (rng.random(n) < pr["exact_prob"])
+    free = ~exact
+    weights = np.zeros((n, K, K))
+    for i in range(n):
+        weights[i, :k[i], :k[i]] = F.FAMILIES[F.NAMES[family[i]]].build(rng, int(k[i]), pr)
+    weights *= 1 - np.eye(K)
+    pulled = (rng.random(n) < pr["pull_prob"]) & ordered & free
     pull, home = np.where(pulled, rng.uniform(*pr["pull"], n), 0.0), np.where(pulled, rng.uniform(0, 1, n) * (k - 1), 0.0)
 
-    # Unordered moves: random costs, some rare, at least one common way out of every state.
-    pair = valid[:, :, None] & valid[:, None, :] & ~np.eye(K, dtype=bool) & ~ordered[:, None, None]
-    rare = rng.random((n, K, K)) < pr["rare_prob"]
-    costs = np.where(rare, rng.uniform(*pr["rare_cost"], (n, K, K)), log_uniform(rng, pr["cost"], (n, K, K))) * pair
-    stuck = np.flatnonzero(((rare | ~pair).all(axis=2) & pair.any(axis=2)).ravel())
-    rows, frm = np.divmod(stuck, K)
-    costs[rows, frm, np.argmin(np.where(pair, costs, np.inf)[rows, frm], axis=1)] = pr["cost"][1]
+    # Dwell: the law, and a mean per state. A family that sets its diagonal sets the means in
+    # proportion to 1 / (1 - P_ii) (exact rows: equal to it, with geometric dwells); the others
+    # take the schema's relative dwells and jitter. Absorbing states never leave, whatever their mean.
+    law = np.array([G.LAWS.index(x) for x in pr["dwell_laws"]])[pick(rng, pr["dwell_laws"], n)] * free
+    shape_ = np.select([law == 1, law == 2], [rng.uniform(*pr["weibull_shape"], n), rng.uniform(*pr["lomax_shape"], n)], 1.0)
+    leave = weights.sum(axis=2)
+    exits = leave > 0
+    typical = (leave * exits).sum(axis=1) / np.maximum(1, exits.sum(axis=1))
+    base = np.where(exact, 1 / np.maximum(typical, 1e-300), log_uniform(rng, pr["dwell_mean"], n))[:, None]
+    by_family = np.maximum(1.0, base * np.where(exits, typical[:, None] / np.where(exits, leave, 1.0), 1.0))
+    by_prior = np.maximum(1.5, base * dwell_rel * log_uniform(rng, pr["dwell_jitter"], (n, K)))
+    means = np.where(own_diagonal[:, None], by_family, by_prior)
 
-    drifting = rng.random(n) < pr["drift_prob"]
+    drifting = (rng.random(n) < pr["drift_prob"]) & free
     drift_sd = np.where(drifting, rng.uniform(*pr["drift_sd"], n), 0.0)
     drift_half_life = np.where(drifting, log_uniform(rng, pr["drift_half_life"], n), 100.0)
 
     # Seasonal transitions: the schema's cycles if it has them, else the shared pool.
-    count = _counts(rng, pr["seasons"], n, (use & s_seasonal[which]).astype(int))
+    count = _counts(rng, pr["seasons"], n, (use & s_seasonal[which]).astype(int)) * free
     M = len(pr["seasons"]) - 1
     pool = np.asarray(pr["periods"], float)
     own = (u & (s_nperiods[which] > 0)[:, None])
@@ -249,11 +256,11 @@ def sample(n: int, rng: np.random.Generator, pr: dict, schemas) -> CategoricalTa
     season_mobility = rng.normal(0, pr["season_mobility"], (n, M)) * used
     season_attraction = _centred(rng, pr["season_attraction"], valid[:, None, :] & (used & ~ordered[:, None])[..., None])
 
-    moving = rng.random(n) < pr["momentum_prob"]
+    moving = (rng.random(n) < pr["momentum_prob"]) & free
     momentum = np.where(moving, np.where(ordered, rng.uniform(*pr["momentum"], n), rng.uniform(*pr["habit"], n)), 0.0)
     memory = np.where(moving & ordered, log_uniform(rng, pr["memory"], n), 10.0)
 
-    feedback = rng.random(n) < pr["feedback_prob"]
+    feedback = (rng.random(n) < pr["feedback_prob"]) & free
     feedback_push = np.where(feedback & ordered, rng.normal(0, pr["feedback_push"], n), 0.0)
     feedback_mobility = np.where(feedback, rng.uniform(*pr["feedback_mobility"], n), 0.0)
     feedback_attraction = _centred(rng, pr["feedback_attraction"], valid & (feedback & ~ordered)[:, None])
@@ -267,14 +274,14 @@ def sample(n: int, rng: np.random.Generator, pr: dict, schemas) -> CategoricalTa
                                     log_uniform(rng, pr["amplitude"], (n, Mn)), pr)
     base_level, scale = rng.uniform(*pr["level"], n), log_uniform(rng, pr["scale"], n)
 
-    events = (shocks.jump_kind != st.NO_JUMPS) & (rng.random(n) < pr["event_prob"])
+    events = (shocks.jump_kind != st.NO_JUMPS) & (rng.random(n) < pr["event_prob"]) & free
     sign = np.where(rng.random(n) < 0.5, -1.0, 1.0)
     event_push = np.where(events & ordered, rng.uniform(*pr["event_push"], n) * sign, 0.0)
     event_mobility = np.where(events, rng.uniform(*pr["event_mobility"], n), 0.0)
     event_attraction = _centred(rng, pr["event_attraction"], valid & (events & ~ordered)[:, None])
 
     return CategoricalTable(labels, domain, naming.astype(object), ordered, k, law, np.where(valid, means, 0.0), shape_,
-                            up * steps, down * steps, pull, home, costs, drift_sd, drift_half_life, seasons, season_push,
+                            family, weights, pull, home, drift_sd, drift_half_life, seasons, season_push,
                             season_mobility, season_attraction, momentum, memory, feedback, feedback_push,
                             feedback_mobility, feedback_attraction, events, event_push, event_mobility, event_attraction,
                             level, np.where(valid, noise, 0.0), np.where(valid, half_life, 0.0), numeric_seasons, ar, shocks,
@@ -282,8 +289,12 @@ def sample(n: int, rng: np.random.Generator, pr: dict, schemas) -> CategoricalTa
 
 
 def _arrays(t: CategoricalTable) -> tuple:
-    return (t.ordered, t.states, t.law, t.dwell_scales(), t.dwell_shape, t.dwell_mean, t.up, t.down, t.pull, t.home,
-            t.costs, t.drift_sd, 2.0 ** (-1 / t.drift_half_life), t.season_push, t.season_mobility, t.season_attraction,
+    moves = t.weights > 0
+    log_weights = np.where(moves, np.log(np.where(moves, t.weights, 1.0)), -np.inf)
+    start = t.dwell_mean * moves.any(axis=2)  # in proportion to how long states last, never absorbed
+    monotone = np.array([f.monotone for f in F.FAMILIES.values()])[t.family]
+    return (t.ordered, monotone, t.states, t.law, t.dwell_scales(), t.dwell_shape, start, log_weights, t.pull, t.home,
+            t.drift_sd, 2.0 ** (-1 / t.drift_half_life), t.season_push, t.season_mobility, t.season_attraction,
             t.momentum, 2.0 ** (-1 / t.memory), t.feedback_push, t.feedback_mobility, t.feedback_attraction, t.event_push,
             t.event_mobility, t.event_attraction, t.effect_level, t.effect_noise,
             1 - 2.0 ** (-1 / np.where(t.effect_half_life > 0, t.effect_half_life, 1.0)), t.ar, t.shocks.scale * (t.shocks.jump_kind > 0),
@@ -334,12 +345,13 @@ def _drifted(x, last, j, t, a, stream):
 @njit(cache=True)
 def _row(values, states, i, key, model, seasons, numeric_seasons, sh, numeric):
     """generator.py's step loop for row i."""
-    (ordered_, n_states, law_, scales_, shape_, means_, up_, down_, pull_, home_, costs_, drift_sd_, drift_a_,
+    (ordered_, monotone_, n_states, law_, scales_, shape_, start_, log_weights, pull_, home_, drift_sd_, drift_a_,
      s_push, s_mobility, s_attraction, momentum_, memory_, fb_push_, fb_mobility_, fb_attr, ev_push_, ev_mobility_,
      ev_attr, effect_level, effect_noise, effect_rate, ar_, jump_scale_, level_, scale_) = model
-    n, k, ordered = values.size, n_states[i], ordered_[i]
+    n, k, ordered, monotone = values.size, n_states[i], ordered_[i], monotone_[i]
     law, scales, dwell_shape = law_[i], scales_[i], shape_[i]
-    pull, home, momentum, memory = pull_[i], home_[i], momentum_[i], memory_[i]
+    pull, home, memory = pull_[i], home_[i], memory_[i]
+    momentum, habit = (momentum_[i], 0.0) if ordered else (0.0, momentum_[i])  # ordered: run on; unordered: repeat
     fb_push, fb_mobility, ev_push, ev_mobility = fb_push_[i], fb_mobility_[i], ev_push_[i], ev_mobility_[i]
     sd, a, jump_scale = drift_sd_[i], drift_a_[i], jump_scale_[i]
     t_all = np.arange(n) * 1.0
@@ -360,15 +372,14 @@ def _row(values, states, i, key, model, seasons, numeric_seasons, sh, numeric):
         cycle[m] = shape(t_all, i, m, seasons)
 
     chain, drift = rand.stream(key, CHAIN), rand.stream(key, DRIFT)
-    x_moves, last = np.zeros(k * k), np.full(k * k, -1)  # the lazy OU of each increment (ordered) or cost
+    x_moves, last = np.zeros(k * k), np.full(k * k, -1)  # the lazy OU of each move's weight
     hazard_drift = rand.normal(drift)
     c_drift = math.sqrt(1 - a * a)
-    up, down = np.empty(max(k - 1, 1)), np.empty(max(k - 1, 1))
     logw, w = np.empty(k), np.empty(k)
     last_move = np.full(k, -1)
     half = max(1.0, (k - 1) / 2)
 
-    s = G._pick(means_[i, :k], rand.uniform(chain))  # occupancy roughly in proportion to how long states last
+    s = G._pick(start_[i, :k], rand.uniform(chain))  # occupancy roughly in proportion to how long states last
     tau, mom, f, jmp, e = 1, 0.0, 0.0, 0.0, effect_level[i, s]
     for t in range(n):
         if t > 0:
@@ -387,25 +398,23 @@ def _row(values, states, i, key, model, seasons, numeric_seasons, sh, numeric):
             u = rand.uniform(chain)
             moved = False
             if u < h:  # the chain may leave: work out where to (the cap below only lowers h)
-                if ordered:
-                    x = pull * (home - s) / half + momentum * mom + fb_push * f + ev_push * jmp
-                    for m in range(n_seasons):
-                        x += s_push[i, m] * cycle[m, t]
-                    for d in range(k - 1 - s):  # the increments a move up or down from s reads
-                        up[d] = up_[i, d] * math.exp(sd * _drifted(x_moves, last, d, t, a, drift)) if sd else up_[i, d]
-                    for d in range(s):
-                        down[d] = down_[i, d] * math.exp(sd * _drifted(x_moves, last, k - 1 + d, t, a, drift)) if sd else down_[i, d]
-                    G._ordinal_logw(s, min(max(x, -G.MAX_PUSH), G.MAX_PUSH), up, down, logw)
-                else:
-                    for j in range(k):
-                        cost = costs_[i, s, j]
-                        if sd and j != s:
-                            cost *= math.exp(sd * _drifted(x_moves, last, s * k + j, t, a, drift))
-                        logw[j] = -cost + fb_attr[i, j] * f + ev_attr[i, j] * jmp + (momentum if j == last_move[s] else 0.0)
+                x = pull * (home - s) / half + momentum * mom + fb_push * f + ev_push * jmp  # 0 when unordered
+                for m in range(n_seasons):
+                    x += s_push[i, m] * cycle[m, t]
+                x = min(max(x, -G.MAX_PUSH), G.MAX_PUSH)
+                for j in range(k):
+                    lw = log_weights[i, s, j]
+                    if j != s and lw > -np.inf:
+                        if sd:
+                            lw += sd * _drifted(x_moves, last, s * k + j, t, a, drift)
+                        lw += (x if j > s else -x) + fb_attr[i, j] * f + ev_attr[i, j] * jmp + (habit if j == last_move[s] else 0.0)
                         for m in range(n_seasons):
-                            logw[j] += s_attraction[i, m, j] * cycle[m, t]
-                G._weights(s, logw, w)
-                moved = u < (G._cap(h, w) if ordered else h)
+                            lw += s_attraction[i, m, j] * cycle[m, t]
+                    logw[j] = lw
+                if monotone:
+                    G._monotone(s, logw)
+                total = G._weights(s, logw, w)
+                moved = total > 0 and u < (G._cap(h, w) if monotone else h)
             if moved:
                 j = G._pick(w, rand.uniform(chain))
                 mom += 1.0 if j > s else -1.0

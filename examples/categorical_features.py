@@ -10,9 +10,19 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from generators import Categorical
-from generators.categorical import SCHEMAS
-from generators.categorical import (CategoricalModel, Drift, Dwell, Effect, Link, Momentum, Nominal, Numeric, Ordinal,
-                                    Season)
+from generators.categorical import (
+    SCHEMAS,
+    CategoricalModel,
+    Drift,
+    Dwell,
+    Effect,
+    Link,
+    Momentum,
+    Moves,
+    Numeric,
+    Season,
+)
+from generators.categorical import families as F
 from generators.shocks import GARCH, HawkesJumps
 from generators.tsi import Fourier
 
@@ -23,6 +33,15 @@ schema = {s.domain: s for s in SCHEMAS}
 def effects(domain, size=1.0, half_life=5.0):
     s = schema[domain]
     return tuple(Effect(size * a, b, half_life) for a, b in zip(s.level, s.noise))
+
+
+def Ordinal(up, down, pull=0.0, home=0.0):
+    """Monotone moves with these increments up and down."""
+    return Moves("monotone", tuple(map(tuple, F._moves(F.ordinal(np.asarray(up), np.asarray(down))))), pull, home)
+
+
+def Nominal(costs):
+    return Moves("nominal", tuple(map(tuple, F._moves(-np.asarray(costs, float)))))
 
 
 def costs(k, c=1.0):

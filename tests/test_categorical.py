@@ -2,20 +2,38 @@ import dataclasses
 
 import numpy as np
 import pytest
+from scipy.linalg import logm
 
 from generators import Categorical
 from generators.base import streams
-from generators.categorical import (SCHEMAS, CategoricalModel, Drift, Dwell, Effect, Link, Momentum, Nominal,
-                                    Numeric, Ordinal, Season)
-from generators.categorical.generator import _cap, _ordinal_logw, _weights
+from generators.categorical import (
+    FAMILIES,
+    SCHEMAS,
+    CategoricalModel,
+    Drift,
+    Dwell,
+    Effect,
+    Link,
+    Momentum,
+    Moves,
+    Numeric,
+    Season,
+)
+from generators.categorical import families as F
+from generators.categorical.generator import _cap, _monotone, _weights
 from generators.shocks import HawkesJumps, PoissonJumps
 from generators.tsi import Fourier
 
 GEN = Categorical()
 
 
+def ordinal(up, down, pull=0.0, home=0.0):
+    """Monotone moves with these increments up and down."""
+    return Moves("monotone", tuple(map(tuple, F._moves(F.ordinal(np.asarray(up), np.asarray(down))))), pull, home)
+
+
 def model(k=4, ordered=True, law="geometric", mean=20.0, shape=1.0, numeric=None, **kw):
-    moves = Ordinal((0.5,) * (k - 1), (0.5,) * (k - 1)) if ordered else Nominal(tuple(
+    moves = ordinal((0.5,) * (k - 1), (0.5,) * (k - 1)) if ordered else Moves("nominal", tuple(
         tuple(0.0 if i == j else 1.0 for j in range(k)) for i in range(k)))
     numeric = numeric or Numeric(tuple(Effect(float(j), 0.5, 2.0) for j in range(k)))
     return CategoricalModel(tuple(f"s{j}" for j in range(k)), moves, Dwell(law, (mean,) * k, shape), numeric, **kw)
@@ -39,22 +57,30 @@ def dwells(states):
     return np.diff(edges)  # complete stays only
 
 
-# The distance rule, exactly, for any increments and any push.
+# The distance rule, exactly, for any monotone weights and anything the extras add.
 
-def test_ordinal_weights_never_increase_with_distance_on_either_side():
+def test_monotone_weights_never_increase_with_distance_on_either_side():
     rng = np.random.default_rng(0)
     for _ in range(2000):
         k = int(rng.integers(2, 9))
-        s, x = int(rng.integers(k)), float(rng.uniform(-6, 6))
+        s = int(rng.integers(k))
         up, down = rng.exponential(1, k - 1) * (rng.random(k - 1) < 0.8), rng.exponential(1, k - 1)
-        logw, w = np.empty(k), np.empty(k)
-        _ordinal_logw(s, x, up, down, logw)
-        _weights(s, logw, w)
+        logw = F.ordinal(up, down)[s] + rng.normal(0, 3, k)  # drift, pushes, seasons and the like
+        logw[rng.random(k) < 0.2] = -np.inf  # moves that never happen
+        w = np.empty(k)
+        _monotone(s, logw)
+        if _weights(s, logw, w) == 0:
+            continue
         h = _cap(float(rng.random()), w)
         p = h * w / w.sum()
         p[s] = 1 - h
         assert np.all(np.diff(p[s:]) <= 1e-12) and np.all(np.diff(p[:s + 1]) >= -1e-12)
         assert p.sum() == pytest.approx(1) and np.all(np.isfinite(p))
+
+
+def test_no_way_out_means_no_move():
+    w = np.empty(3)
+    assert _weights(1, np.full(3, -np.inf), w) == 0 and np.all(w == 0)
 
 
 def test_ordered_chains_follow_the_distance_rule_with_every_extra_on():
@@ -63,7 +89,7 @@ def test_ordered_chains_follow_the_distance_rule_with_every_extra_on():
               seasons=(Season(Fourier(50.0, (1.0,), (0.0,)), push=1.5, mobility=1.0),),
               feedback=Link(0.8, 0.5), events=Link(1.5, 2.0),
               numeric=Numeric(tuple(Effect(j - 2.5, 1.0, 3.0) for j in range(6)), jumps=PoissonJumps(0.02, 4.0)))
-    p = dataclasses.replace(p, moves=Ordinal(up, down, pull=1.0, home=2.5))
+    p = dataclasses.replace(p, moves=ordinal(up, down, pull=1.0, home=2.5))
     states = GEN.generate_from(p, 300_000, 1).states
     # Pooled over time the rule still holds (a mixture of monotone rows is monotone).
     for i, row in enumerate(transitions(states, 6)):
@@ -72,7 +98,7 @@ def test_ordered_chains_follow_the_distance_rule_with_every_extra_on():
 
 def test_up_and_down_have_their_own_profiles():
     """Cheap long moves up, dear ones down: the chain jumps further up than down."""
-    p = dataclasses.replace(model(6), moves=Ordinal((0.5, 0.01, 0.01, 0.01, 0.01), (0.5, 5.0, 5.0, 5.0, 5.0), 1.5, 2.5))
+    p = dataclasses.replace(model(6), moves=ordinal((0.5, 0.01, 0.01, 0.01, 0.01), (0.5, 5.0, 5.0, 5.0, 5.0), 1.5, 2.5))
     frm, to, _ = moves(GEN.generate_from(p, 100_000, 2).states)
     d = to - frm
     assert d[d > 0].mean() > 1.5 > 1.25 > -d[d < 0].mean()
@@ -127,7 +153,8 @@ def test_ordered_momentum_makes_moves_run_on():
     def same_direction(strength):
         frm, to, _ = moves(GEN.generate_from(model(6, mean=10.0, momentum=Momentum(strength, 20.0)), 200_000, 8).states)
         sign = np.sign(to - frm)
-        return (sign[1:] == sign[:-1]).mean()
+        inner = (frm[1:] > 0) & (frm[1:] < 5)  # room to keep going either way
+        return (sign[1:] == sign[:-1])[inner].mean()
 
     assert same_direction(2.0) > same_direction(0.0) + 0.1
 
@@ -242,16 +269,21 @@ def test_finite_for_long_series():
 
 
 def test_every_state_is_reachable_when_unordered():
+    """The unordered families have no absorbing states: from anywhere, anywhere can be reached."""
     for seed in range(60):
         p = GEN.sample_params(streams(seed)[0])
         if not p.ordered:
-            costs = np.asarray(p.moves.costs)
-            assert all(np.sort(row[np.arange(len(row)) != i])[0] <= 3.0 for i, row in enumerate(costs))
+            reach = (np.asarray(p.moves.weights) > 0) | np.eye(p.n_states, dtype=bool)
+            for _ in range(p.n_states):
+                reach = reach | ((reach.astype(int) @ reach.astype(int)) > 0)
+            assert reach.all(), p
 
 
 @pytest.mark.parametrize("bad", [
-    lambda p: dataclasses.replace(p, moves=Ordinal((0.5, -0.1, 0.5), (0.5,) * 3)),
-    lambda p: dataclasses.replace(p, moves=Ordinal((0.5,) * 2, (0.5,) * 3)),
+    lambda p: dataclasses.replace(p, moves=Moves("monotone", ((0, 1, 1, 1),) * 3 + ((1, 1, -1, 0),))),
+    lambda p: dataclasses.replace(p, moves=Moves("monotone", ((0, 1, 1),) * 3)),
+    lambda p: dataclasses.replace(p, moves=Moves("zigzag", p.moves.weights)),
+    lambda p: dataclasses.replace(p, moves=Moves("nominal", p.moves.weights, pull=1.0)),  # pulls are for ordered states
     lambda p: dataclasses.replace(p, labels=("a", "a", "b", "c")),
     lambda p: dataclasses.replace(p, dwell=Dwell("lomax", (10.0,) * 4, 0.9)),
     lambda p: dataclasses.replace(p, dwell=Dwell("geometric", (0.5,) * 4)),
@@ -270,3 +302,131 @@ def test_states_alone_match_the_full_path():
         states, y = gen.simulate_paths(p, 2000, np.random.default_rng(3))
         alone, none = gen.simulate_paths(p, 2000, np.random.default_rng(3), numeric=False)
         assert np.array_equal(states, alone) and none is None
+
+
+# Matrix families.
+
+def family_gen(name, exact=1.0, **prior):
+    ordered = FAMILIES[name].ordered
+    table = {"ordered_families" if ordered else "unordered_families": {name: 1.0}}
+    return Categorical(prior={**table, "schema_prob": 0.0, "generic_ordered": float(ordered), "exact_prob": exact, **prior})
+
+
+def full_matrix(p):
+    """The matrix an exact series runs on: its moves, and 1 - 1 / mean dwell of staying."""
+    w = np.asarray(p.moves.weights)
+    absorbing = w.sum(axis=1) == 0
+    return w + np.diag(np.where(absorbing, 1.0, 1 - 1 / np.asarray(p.dwell.means)))
+
+
+def built(name, k, seed=0):
+    return FAMILIES[name].build(np.random.default_rng(seed), k, F.PRIOR)
+
+
+@pytest.mark.parametrize("name", list(FAMILIES))
+def test_every_family_builds_a_stochastic_matrix(name):
+    for k in (2, 3, 5, 8):
+        for seed in range(30):
+            p = built(name, k, seed)
+            assert p.shape == (k, k) and p.min() >= 0 and np.allclose(p.sum(axis=1), 1)
+
+
+def test_family_shapes():
+    rng = np.random.default_rng(1)
+    for seed in range(20):
+        k = int(rng.integers(3, 9))
+        d = np.arange(k)[None, :] - np.arange(k)[:, None]
+        for name in ("monotone", "asymmetric"):
+            p = built(name, k, seed)
+            for i, row in enumerate(p):
+                assert np.all(np.diff(row[i + 1:]) <= 1e-12) and np.all(np.diff(row[:i]) >= -1e-12)
+        assert np.all(built("asymmetric", k, seed)[d < -1] == 0)  # one level down at a time
+        assert np.all(built("birth_death", k, seed)[np.abs(d) > 1] == 0)
+        p = built("lifecycle", k, seed)
+        assert np.all(p[:-1][d[:-1] < -1] == 0) and np.all(p[:-1, -1] > 0)  # one tier down at most; churn from any
+        p = built("degradation", k, seed)
+        assert np.all(p[:-1][d[:-1] < 0] == 0)  # wear only moves forward
+        assert p[-1, -1] == 1 or (p[-1, 0] > 0 and p[-1, 1:-1].sum() == 0)  # failed for good, or repaired
+        p = built("circulant", k, seed)
+        assert all(np.allclose(np.roll(p[0], i), p[i]) for i in range(k)) and np.allclose(p.sum(axis=0), 1)
+
+
+def test_rouwenhorst_matches_its_known_form():
+    p = F.rouwenhorst(3, 0.9, 0.9)
+    assert np.allclose(p[0], [0.81, 0.18, 0.01]) and np.allclose(p[1], [0.09, 0.82, 0.09])
+    pi = np.linalg.matrix_power(F.rouwenhorst(6, 0.8, 0.8), 500)[0]
+    assert np.allclose(pi, [1, 5, 10, 10, 5, 1] / np.float64(32))  # binomial when p = q
+
+
+def test_embeddable_is_the_exponential_of_a_generator_with_an_absorbing_last_state():
+    for seed in range(20):
+        p = built("embeddable", 6, seed)
+        q = logm(p).real
+        assert np.allclose(p[-1], np.eye(6)[-1])
+        assert np.all(q[~np.eye(6, dtype=bool)] > -1e-8) and np.allclose(q.sum(axis=1), 0, atol=1e-8)
+        assert np.all(p[:-1, 2:] > 0)  # multi-notch moves and jumps to default
+
+
+def test_gravity_is_reversible():
+    for seed in range(20):
+        p = built("gravity", 5, seed)
+        pi = np.linalg.matrix_power(p, 5000)[0]
+        flow = pi[:, None] * p
+        assert np.allclose(flow, flow.T, atol=1e-10)
+
+
+def test_periodic_moves_through_its_classes_in_turn():
+    for seed in range(20):
+        p = built("periodic", 6, seed)
+        assert np.all(np.diag(p) == 0)
+        d = np.abs(np.linalg.eigvals(p))
+        assert np.sum(np.isclose(d, 1)) >= 2  # a cycle: more than one eigenvalue on the unit circle
+
+
+@pytest.mark.parametrize("name", ["mean_reverting", "birth_death", "gravity", "periodic", "circulant"])
+def test_exact_series_run_on_the_family_matrix(name):
+    for seed in range(3):
+        s = family_gen(name).generate(300_000, seed)
+        p, k = full_matrix(s.params), s.params.n_states
+        seen = np.bincount(s.states[:-1], minlength=k)
+        empirical = transitions(s.states, k)
+        for i in np.flatnonzero(seen > 3000):
+            assert np.allclose(empirical[i], p[i], atol=0.02), (name, i, empirical[i], p[i])
+
+
+def test_exact_gravity_series_are_reversible():
+    s = family_gen("gravity").generate(400_000, 5)
+    counts = np.zeros((s.params.n_states,) * 2)
+    np.add.at(counts, (s.states[:-1], s.states[1:]), 1)
+    big = counts + counts.T > 2000
+    assert np.allclose(counts[big], counts.T[big], rtol=0.15)
+
+
+@pytest.mark.parametrize("name", ["embeddable", "lifecycle", "degradation"])
+def test_absorbing_states_hold_for_good(name):
+    for seed in range(20):
+        s = family_gen(name, exact=0.0).generate(20_000, seed)
+        absorbing = np.flatnonzero(np.asarray(s.params.moves.weights).sum(axis=1) == 0)
+        for a in absorbing:
+            hit = np.flatnonzero(s.states == a)
+            assert hit.size == 0 or np.all(s.states[hit[0]:] == a)
+
+
+@pytest.mark.parametrize("name", list(FAMILIES))
+def test_moves_that_never_happen_never_happen_whatever_the_extras(name):
+    """The extras (drift, pushes, seasons, feedback, events) move the weights but keep the zeros."""
+    for seed in range(8):
+        s = family_gen(name, exact=0.0).generate(20_000, seed)
+        frm, to, _ = moves(s.states)
+        assert np.all(np.asarray(s.params.moves.weights)[frm, to] > 0)
+
+
+def test_exact_series_have_no_extras():
+    for name in ("mean_reverting", "gravity", "periodic"):
+        p = family_gen(name).sample_params(np.random.default_rng(0))
+        assert p.dwell.law == "geometric" and not (p.drift.sd or p.seasons or p.momentum.strength or p.feedback.on or p.events.on)
+
+
+def test_every_family_turns_up():
+    seen = {GEN.sample_params(np.random.default_rng(seed)).moves.family for seed in range(400)}
+    assert seen == set(FAMILIES)

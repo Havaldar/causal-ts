@@ -1,6 +1,18 @@
-from .generator import (Categorical, CategoricalModel, CategoricalSeries, Drift, Dwell, Effect, Link, Momentum, Nominal,
-                        Numeric, Ordinal, Season)
+from .families import FAMILIES
+from .generator import (
+                        Categorical,
+                        CategoricalModel,
+                        CategoricalSeries,
+                        Drift,
+                        Dwell,
+                        Effect,
+                        Link,
+                        Momentum,
+                        Moves,
+                        Numeric,
+                        Season,
+)
 from .schemas import SCHEMAS, Schema
 
 __all__ = ["Categorical", "CategoricalModel", "CategoricalSeries", "Drift", "Dwell", "Effect", "Link", "Momentum",
-           "Nominal", "Numeric", "Ordinal", "Season", "SCHEMAS", "Schema"]
+           "Moves", "Numeric", "Season", "FAMILIES", "SCHEMAS", "Schema"]
