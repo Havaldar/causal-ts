@@ -190,18 +190,21 @@ def lags(table: KernelTable, n_lags: int) -> np.ndarray:
 
 
 @njit(parallel=True, cache=True)
-def _hermitian_noise(keys, scale):
-    """scale times complex normal noise with E|xi|^2 = 1, real at bin 0 and the last bin (m / 2).
-    Returned as (n, bins, 2): real and imaginary parts."""
-    n, bins = scale.shape
+def _hermitian_noise(keys, lam, m):
+    """sqrt(m * lam) times complex normal noise with E|xi|^2 = 1, real at bin 0 and the last bin
+    (m / 2); negative lam (float round-off) counts as 0. Returned as (n, bins, 2): real and
+    imaginary parts."""
+    n, bins = lam.shape
     out = np.zeros((n, bins, 2))
     for i in prange(n):
         st = rand.stream(keys[i])
-        out[i, 0, 0] = scale[i, 0] * rand.normal(st)
-        for k in range(1, bins - 1):
-            out[i, k, 0] = scale[i, k] * rand.normal(st) / math.sqrt(2.0)
-            out[i, k, 1] = scale[i, k] * rand.normal(st) / math.sqrt(2.0)
-        out[i, bins - 1, 0] = scale[i, bins - 1] * rand.normal(st)
+        for k in range(bins):
+            scale = math.sqrt(m * max(lam[i, k], 0.0))
+            if k == 0 or k == bins - 1:
+                out[i, k, 0] = scale * rand.normal(st)
+            else:
+                out[i, k, 0] = scale * rand.normal(st) / math.sqrt(2.0)
+                out[i, k, 1] = scale * rand.normal(st) / math.sqrt(2.0)
     return out
 
 
@@ -225,12 +228,12 @@ def simulate(table: KernelTable, lengths, keys, workers: int = -1, max_doublings
             spec = spectrum(table.take(rows), size, workers)
             ok = spec.min(axis=1) >= -1e-8 * spec.max(axis=1)  # negatives this small are float round-off
             for r, s, good in zip(rows, spec, ok):
-                lam[r] = np.clip(s, 0, None) if good else None
+                lam[r] = s if good else None
             m[rows[~ok]] *= 2
     out = [None] * len(table)
     for size in np.unique(m):
         rows = np.flatnonzero(m == size)
-        xi = _hermitian_noise(keys[rows], np.sqrt(size * np.stack([lam[r] for r in rows])))
+        xi = _hermitian_noise(keys[rows], np.stack([lam[r] for r in rows]), size)
         x = scipy.fft.irfft(xi.view(np.complex128)[..., 0], size, axis=1, workers=workers)
         for j, r in enumerate(rows):
             out[r] = x[j, :lengths[r]]

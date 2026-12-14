@@ -208,36 +208,53 @@ INNOVATION, VOLATILITY_NOISE, JUMP_COUNTS = 1, 2, 3  # stream salts
 
 @njit(cache=True)
 def fill_shocks(e, sh, i, key):
-    """Fill e with the unit-variance shocks e_t = s_t z_t of series i."""
+    """Fill e with the unit-variance shocks e_t = s_t z_t of series i. Each loop is a function
+    of its own: numba compiles small loops over one stream far better than one big body."""
     innovation, t_df, kind, vol, omega, start, _, _, _, _, _, _, _, _ = sh
-    innovation, t_df, kind, vol, omega, start = innovation[i], t_df[i], kind[i], vol[i], omega[i], start[i]
-    st = rand.stream(key, INNOVATION)
+    _innovations(e, rand.stream(key, INNOVATION), innovation[i], t_df[i])
+    if kind[i] == SV:
+        _stochastic_volatility(e, rand.stream(key, VOLATILITY_NOISE), vol[i, 0], vol[i, 1], start[i])
+    elif kind[i] == TGARCH:
+        _tgarch(e, omega[i], vol[i, 0], vol[i, 1], vol[i, 2], start[i])
+    elif kind[i] != CONSTANT:
+        _garch(e, kind[i], omega[i], vol[i])
+
+
+@njit(cache=True)
+def _innovations(e, st, innovation, t_df):
     for t in range(e.size):
         e[t] = rand.innovation(st, innovation, t_df)
-    if kind == CONSTANT:
-        return
-    if kind == SV:  # x_t = phi x_{t-1} + sigma eta_t from a stationary draw; log h_t = x_t - sd^2 / 2
-        st = rand.stream(key, VOLATILITY_NOISE)
-        x = start * rand.normal(st)
-        for t in range(e.size):
-            x = vol[0] * x + vol[1] * rand.normal(st)
-            e[t] *= math.exp((x - start * start / 2) / 2)
-    elif kind == TGARCH:  # s_t = omega + alpha_pos e+_{t-1} + alpha_neg e-_{t-1} + beta s_{t-1}
-        s = start
-        for t in range(e.size):
-            e[t] *= s
-            s = omega + vol[2] * s + (vol[0] * e[t] if e[t] > 0 else -vol[1] * e[t])
-    else:  # h_t = omega + sum_i alpha_i e_{t-i}^2 (+ gamma e_{t-1}^2 if e_{t-1} < 0) + beta h_{t-1}
-        alpha = vol if kind == ARCH else vol[:1]
-        beta = 0.0 if kind == ARCH else vol[1]
-        gamma = vol[2] if kind == GJR else 0.0
-        h, past = 1.0, np.ones(3)
-        for t in range(e.size):
-            h = omega + beta * h + (gamma * past[0] ** 2 if past[0] < 0 else 0.0)
-            for k in range(alpha.size):
-                h += alpha[k] * past[k] ** 2
-            e[t] *= math.sqrt(h)
-            past[2], past[1], past[0] = past[1], past[0], e[t]
+
+
+@njit(cache=True)
+def _stochastic_volatility(e, st, phi, sigma, start):
+    """x_t = phi x_{t-1} + sigma eta_t from a stationary draw; log h_t = x_t - sd^2 / 2."""
+    x = start * rand.normal(st)
+    for t in range(e.size):
+        x = phi * x + sigma * rand.normal(st)
+        e[t] *= math.exp((x - start * start / 2) / 2)
+
+
+@njit(cache=True)
+def _tgarch(e, omega, alpha_pos, alpha_neg, beta, start):
+    """s_t = omega + alpha_pos e+_{t-1} + alpha_neg e-_{t-1} + beta s_{t-1}."""
+    s = start
+    for t in range(e.size):
+        e[t] *= s
+        s = omega + beta * s + (alpha_pos * e[t] if e[t] > 0 else -alpha_neg * e[t])
+
+
+@njit(cache=True)
+def _garch(e, kind, omega, vol):
+    """h_t = omega + sum_i alpha_i e_{t-i}^2 (+ gamma e_{t-1}^2 if e_{t-1} < 0) + beta h_{t-1}."""
+    a1, a2, a3 = (vol[0], vol[1], vol[2]) if kind == ARCH else (vol[0], 0.0, 0.0)
+    beta = 0.0 if kind == ARCH else vol[1]
+    gamma = vol[2] if kind == GJR else 0.0
+    h, e1, e2, e3 = 1.0, 1.0, 1.0, 1.0  # e1 = e_{t-1}, ...
+    for t in range(e.size):
+        h = omega + beta * h + a1 * e1 * e1 + a2 * e2 * e2 + a3 * e3 * e3 + (gamma * e1 * e1 if e1 < 0 else 0.0)
+        e[t] *= math.sqrt(h)
+        e1, e2, e3 = e[t], e1, e2
 
 
 @njit(cache=True)

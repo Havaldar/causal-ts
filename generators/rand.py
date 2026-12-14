@@ -110,6 +110,8 @@ def gamma(st, shape):
             continue
         v = v * v * v
         u = uniform(st)
+        if u < 1.0 - 0.0331 * z**4:  # the squeeze: accepts most draws without the logs below
+            return d * v * boost
         if math.log(u + 1e-300) < 0.5 * z * z + d - d * v + d * math.log(v):
             return d * v * boost
 
@@ -127,7 +129,7 @@ NORMAL, STUDENT_T, LAPLACE = 0, 1, 2
 def innovation(st, kind, df):
     """A unit-variance draw: normal, Student t with df > 2, or Laplace."""
     if kind == STUDENT_T:
-        return normal(st) / math.sqrt(2.0 * gamma(st, df / 2.0) / df) * math.sqrt((df - 2.0) / df)
+        return normal(st) * math.sqrt((df - 2.0) / (2.0 * gamma(st, df / 2.0)))
     if kind == LAPLACE:
         return (1.0 if uniform(st) < 0.5 else -1.0) * exponential(st) / math.sqrt(2.0)
     return normal(st)

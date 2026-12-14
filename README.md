@@ -43,9 +43,9 @@ base kernels); Classical's are a `ClassicalModel`: a list of `Component` core eq
 | Name | What it is |
 |---|---|
 | `kernel_synth` | Stationary KernelSynth: a probabilistic grammar composes a Gaussian-process kernel from continuous priors, then one exact FFT draw. Length-agnostic: a prefix of a long sample is distributed like a short one. Priors fitted to fev. |
-| `classical` | Classical econometrics: a mixture autoregressive model (Wong & Li 2000), after Nixtla SynForecast's `MARGenerator`: a regime-switching AR core passed through one shared stationary filter (AR and seasonal). Regimes chosen independently each step, by contiguous segments with their own mix, or by a softmax of the recent standardised values; shocks with constant, ARCH, GARCH, GJR, TGARCH or stochastic volatility; normal / t / Laplace innovations; jumps from a Poisson or a self-exciting Hawkes process, which enter like shocks and so die away through the AR filter. Series are stationary. Stable by construction for any switching; exact paths are prefix-consistent; ~1 ms per 2048 points (numba). Priors fitted to stationary economic and financial series (jumps by hand). |
-| `tsi` | Trend + seasonality + irregular, after Nixtla SynForecast's `TSIGenerator`: a flat trend, a linear spline or its RBF-smoothed version (knots from t = 0 for as long as the series runs, at gaps of G U(0.5, 1.5) steps with G = 1024 / LogU(1, 1024), and an independent slope per knot on a time scale of its own), 0-3 random Fourier seasonal shapes (period within about 10% of a calendar or trading-day bar period, up to 10 harmonics with random coefficients, zero mean), and noise from the shared shock models (normal / t / Laplace, optional clustered volatility and AR(1), and Poisson or Hawkes jumps as one-step outliers), combined additively or multiplicatively (additive in logs, so positive). Everything is defined per step rather than relative to the series' length, so prefixes are exact. ~1.5 ms per 2048 points. Not yet fitted. |
-| `categorical` | A chain of labelled states and the numeric series they drive, both returned. Each step the chain decides whether to leave (a dwell law per state: geometric, Weibull or heavy-tailed Lomax) and then where to: ordered states move with their own decreasing profile up and down, so P(i -> j) never increases with the distance on either side at any step (staying included); unordered states by random costs, with rare moves. The matrix drifts (OU in logs), and transitions can follow seasonal cycles, momentum (moves run on; unordered: routines repeat), feedback from the numeric series and jumps in it (Poisson or Hawkes events that switch states). Each state shifts the numeric series' level and noise. Labels from a library of 16 schemas (credit ratings, machine status, sleep stages, market sessions, ...) with matching effects, or neutral or shuffled names. Prefix-exact; ~0.1 s per 100k points. Priors by hand. |
+| `classical` | Classical econometrics: a mixture autoregressive model (Wong & Li 2000), after Nixtla SynForecast's `MARGenerator`: a regime-switching AR core passed through one shared stationary filter (AR and seasonal). Regimes chosen independently each step, by contiguous segments with their own mix, or by a softmax of the recent standardised values; shocks with constant, ARCH, GARCH, GJR, TGARCH or stochastic volatility; normal / t / Laplace innovations; jumps from a Poisson or a self-exciting Hawkes process, which enter like shocks and so die away through the AR filter. Series are stationary. Stable by construction for any switching; exact paths are prefix-consistent; about 0.4 ms per 8192 points in a batch, one core (numba). Priors fitted to stationary economic and financial series (jumps by hand). |
+| `tsi` | Trend + seasonality + irregular, after Nixtla SynForecast's `TSIGenerator`: a flat trend, a linear spline or its RBF-smoothed version (knots from t = 0 for as long as the series runs, at gaps of G U(0.5, 1.5) steps with G = 1024 / LogU(1, 1024), and an independent slope per knot on a time scale of its own), 0-3 random Fourier seasonal shapes (period within about 10% of a calendar or trading-day bar period, up to 10 harmonics with random coefficients, zero mean), and noise from the shared shock models (normal / t / Laplace, optional clustered volatility and AR(1), and Poisson or Hawkes jumps as one-step outliers), combined additively or multiplicatively (additive in logs, so positive). Everything is defined per step rather than relative to the series' length, so prefixes are exact. About 0.9 ms per 8192 points in a batch, one core. Not yet fitted. |
+| `categorical` | A chain of labelled states and the numeric series they drive, both returned. Each step the chain decides whether to leave (a dwell law per state: geometric, Weibull or heavy-tailed Lomax) and then where to: ordered states move with their own decreasing profile up and down, so P(i -> j) never increases with the distance on either side at any step (staying included); unordered states by random costs, with rare moves. The matrix drifts (OU in logs), and transitions can follow seasonal cycles, momentum (moves run on; unordered: routines repeat), feedback from the numeric series and jumps in it (Poisson or Hawkes events that switch states). Each state shifts the numeric series' level and noise. Labels from a library of 16 schemas (credit ratings, machine status, sleep stages, market sessions, ...) with matching effects, or neutral or shuffled names. Prefix-exact; about 1 ms per 8192 points in a batch, one core. Priors by hand. |
 
 Jumps (`generators/shocks.py`, shared by Classical and TSI) are an additive term J_t: N_t jumps
 at step t, each of size scale * sign * |z| (z a unit-variance Laplace, t or normal draw, so scale
@@ -76,6 +76,42 @@ shuffled), the moves (`Ordinal(up, down, pull, home)` or `Nominal(costs)`), the 
 (per-state `Effect`s: level in noise sds, noise multiple, half-life; Fourier seasonality; noise
 and jumps as in TSI). Feedback and events act one step later, so y_{t-1}, J_{t-1} -> s_t -> y_t is
 a causal loop with known coefficients. Schemas are in `schemas.py`; pass `schemas=` to use your own.
+
+## Training batches (`generators/batch.py`)
+
+```python
+from generators import Categorical, Classical, KernelSynth, TSI
+from generators.augment import Missingness
+from generators.batch import BatchSampler, Source
+
+sampler = BatchSampler({"kernel_synth": KernelSynth(), "classical": Classical(), "tsi": TSI(),
+                        "categorical": Source(Categorical(), weight=0.5, steps=(Missingness(),))},
+                       batch_size=512, length=8192)
+batch = sampler.sample(seed)          # or: for batch in sampler.batches(seed): ...
+batch.values, batch.observed          # (512, 8192) float64 and bool
+batch.params(i)                       # row i's model, as the generator's params object
+```
+
+Each generator gets floor(weight x batch size) rows and the leftover rows are drawn by weight.
+It draws all its models at once (`sample_table`: params as padded arrays, sampled with a few
+vectorised draws) and simulates them all at once (`simulate_table`: one compiled numba loop over
+the rows, in parallel threads); the rows land in shuffled places. Every row has a random stream of
+its own (a 64-bit key from the batch seed; `generators/rand.py`), so a row's path depends only on
+its model and key, and prefixes stay exact (KernelSynth's FFT draw aside). Each generator's
+`simulate` runs the same compiled loop on a table of one row, so there is one implementation.
+Generators without tables, and augmentation steps, go one row at a time.
+
+Speed at 512 x 8192, mixed equally, on a 4-core cloud machine (`examples/batch_timing.py`):
+
+| | per batch | batches/s |
+|---|---|---|
+| 1 thread | 340 ms | 3.0 |
+| 4 threads | 124 ms | 8.1 |
+| 4 processes, 1 thread each (as data-loader workers) | | 11.0 |
+| 4 threads, spikes + missingness on every row | 410 ms | 2.4 |
+
+One core per batch: Categorical and TSI about 0.9-1 ms per row, Classical and KernelSynth about
+0.4 ms. Augmentation steps cost about 0.3 ms per row each, mostly Python per row.
 
 ## Augmentations (`generators/augment/`)
 

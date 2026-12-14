@@ -32,8 +32,8 @@ class Flat:
 # Knot slopes are N(0, slope_sd^2) cut at +-SLOPE_CLIP sd, so a trend's steepest slope is known.
 SLOPE_CLIP = 4.0
 # The RBF version only adds the smoothing of knots within this many widths of t (the rest is
-# below 1e-15 of a knot's slope change times the width).
-RBF_REACH = 8.0
+# below 1e-9 of a knot's slope change times the width).
+RBF_REACH = 6.0
 
 
 @dataclass(frozen=True)
@@ -97,7 +97,10 @@ class RBFSpline:
         t = np.asarray(t, dtype=float)
         if t.size == 0:
             return np.zeros_like(t)
-        return _rbf(t, *self.knots(max(t.max(), 0.0)), self.width)
+        order = np.argsort(t, kind="stable")
+        out = np.empty_like(t)
+        out[order] = _rbf(t[order], *self.knots(max(t.max(), 0.0)), self.width)
+        return out
 
     def max_slope(self):
         return SLOPE_CLIP * self.slope_sd
@@ -153,33 +156,43 @@ def _smooth_relu(x, width):
 @njit(cache=True)
 def _rbf(t, times, slopes, width):
     """The spline with max(t - knot, 0) swapped for its smoothed version at every knot within
-    RBF_REACH widths of t, minus the same at t = 0."""
+    RBF_REACH widths of t, minus the same at t = 0. ``t`` ascending; the loop goes knot by knot
+    over the steps near it."""
     reach = RBF_REACH * width
     out = _spline(t, times, slopes)
     at_zero = 0.0
     for i in range(1, times.size):
-        if times[i] > reach:
-            break
-        at_zero += (slopes[i] - slopes[i - 1]) * _smooth_relu(-times[i], width)
-    for n in range(t.size):
-        lo = max(np.searchsorted(times, t[n] - reach, side="left"), 1)
-        hi = np.searchsorted(times, t[n] + reach, side="right")
-        for i in range(lo, hi):
+        change = slopes[i] - slopes[i - 1]
+        if times[i] <= reach:
+            at_zero += change * _smooth_relu(-times[i], width)
+        lo = np.searchsorted(t, times[i] - reach, side="left")
+        hi = np.searchsorted(t, times[i] + reach, side="right")
+        for n in range(lo, hi):
             x = t[n] - times[i]
-            out[n] += (slopes[i] - slopes[i - 1]) * (_smooth_relu(x, width) - max(x, 0.0))
-        out[n] -= at_zero
-    return out
+            out[n] += change * (_smooth_relu(x, width) - max(x, 0.0))
+    return out - at_zero
+
+
+ANCHOR = 64  # _fourier works out cos and sin directly every this many steps
 
 
 @njit(cache=True)
 def _fourier(t, period, cos, sin):
-    """sum_k cos[k-1] cos(k a) + sin[k-1] sin(k a), a = 2 pi t / period, with cos(k a) and sin(k a)
-    from those of a by the angle-addition recurrence (two trig calls per step, not 2K)."""
+    """sum_k cos[k-1] cos(k a) + sin[k-1] sin(k a), a = 2 pi t / period. cos(k a) and sin(k a)
+    come from those of a by the angle-addition recurrence; for steps t = 0, 1, 2, ... (as the
+    generators call it) a itself advances by a fixed rotation too, worked out afresh every ANCHOR
+    steps so rounding never builds up. Either way each value depends only on t, not on t.size."""
     out = np.empty(t.size)
+    step = 2 * math.pi / period
+    dc, ds = math.cos(step), math.sin(step)
+    c1, s1 = 1.0, 0.0
     for n in range(t.size):
-        phase = t[n] / period
-        a = 2 * math.pi * (phase - math.floor(phase))
-        c1, s1 = math.cos(a), math.sin(a)
+        if n % ANCHOR == 0 or t[n] != t[n - 1] + 1:
+            phase = t[n] / period
+            a = 2 * math.pi * (phase - math.floor(phase))
+            c1, s1 = math.cos(a), math.sin(a)
+        else:
+            c1, s1 = c1 * dc - s1 * ds, s1 * dc + c1 * ds
         ck, sk, total = c1, s1, 0.0
         for k in range(cos.size):
             total += cos[k] * ck + sin[k] * sk

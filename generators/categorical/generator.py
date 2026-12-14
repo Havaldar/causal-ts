@@ -501,11 +501,10 @@ class Categorical(Generator):
         rare = rng.random((k, k)) < pr["rare_prob"]
         costs = np.where(rare, rng.uniform(*pr["rare_cost"], (k, k)), costs)
         np.fill_diagonal(costs, 0.0)
-        for i in range(k):  # at least one common way out
-            others = [j for j in range(k) if j != i]
-            if all(rare[i, j] for j in others):
-                costs[i, others[int(np.argmin(costs[i, others]))]] = pr["cost"][1]
-        return Nominal(tuple(tuple(float(c) for c in row) for row in costs))
+        others = ~np.eye(k, dtype=bool)
+        for i in np.flatnonzero((rare | ~others).all(axis=1)):  # at least one common way out
+            costs[i, np.argmin(np.where(others[i], costs[i], np.inf))] = pr["cost"][1]
+        return Nominal(tuple(tuple(float(c) for c in row) for row in costs.tolist()))
 
     def _season(self, rng, periods, k, ordered):
         pr = self.prior
