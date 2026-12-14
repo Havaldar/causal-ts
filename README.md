@@ -46,6 +46,7 @@ base kernels); Classical's are a `ClassicalModel`: a list of `Component` core eq
 | `classical` | Classical econometrics: a mixture autoregressive model (Wong & Li 2000), after Nixtla SynForecast's `MARGenerator`: a regime-switching AR core passed through one shared stationary filter (AR and seasonal). Regimes chosen independently each step, by contiguous segments with their own mix, or by a softmax of the recent standardised values; shocks with constant, ARCH, GARCH, GJR, TGARCH or stochastic volatility; normal / t / Laplace innovations; jumps from a Poisson or a self-exciting Hawkes process, which enter like shocks and so die away through the AR filter. Series are stationary. Stable by construction for any switching; exact paths are prefix-consistent; about 0.4 ms per 8192 points in a batch, one core (numba). Priors fitted to stationary economic and financial series (jumps by hand). |
 | `tsi` | Trend + seasonality + irregular, after Nixtla SynForecast's `TSIGenerator`: a flat trend, a linear spline or its RBF-smoothed version (knots from t = 0 for as long as the series runs, at gaps of G U(0.5, 1.5) steps with G = 1024 / LogU(1, 1024), and an independent slope per knot on a time scale of its own), 0-3 random Fourier seasonal shapes (period within about 10% of a calendar or trading-day bar period, up to 10 harmonics with random coefficients, zero mean), and noise from the shared shock models (normal / t / Laplace, optional clustered volatility and AR(1), and Poisson or Hawkes jumps as one-step outliers), combined additively or multiplicatively (additive in logs, so positive). Everything is defined per step rather than relative to the series' length, so prefixes are exact. About 0.9 ms per 8192 points in a batch, one core. Not yet fitted. |
 | `categorical` | A chain of labelled states and the numeric series they drive, both returned. Each step the chain decides whether to leave (a dwell law per state: geometric, Weibull or heavy-tailed Lomax) and then where to: ordered states move with their own decreasing profile up and down, so P(i -> j) never increases with the distance on either side at any step (staying included); unordered states by random costs, with rare moves. The matrix drifts (OU in logs), and transitions can follow seasonal cycles, momentum (moves run on; unordered: routines repeat), feedback from the numeric series and jumps in it (Poisson or Hawkes events that switch states). Each state shifts the numeric series' level and noise. Labels from a library of 16 schemas (credit ratings, machine status, sleep stages, market sessions, ...) with matching effects, or neutral or shuffled names. Prefix-exact; about 1 ms per 8192 points in a batch, one core. Priors by hand. |
+| `event_pulses` | Events and pulses (shot noise): a baseline plus one or two trains of shaped pulses, y_t = scale (b_t + sum_k a_k h((t - tau_k) / w_k)). Event times are periodic (a metronome with optional jitter and subdivided beats that fire with probability `fill`: rhythms), Poisson, Hawkes (bursts, counted per step as the shared jumps are) or a renewal process with gamma or Weibull gaps (lumpy demand). Each pulse is a one-step spike, a box, a triangle, a fast rise with an exponential decay, a Gaussian bump, a ramp that resets at the next event (sawtooth) or a step (level shifts). Amplitudes are a size times a constant, log-normal, AR(1)-over-events, trending or cyclical factor, with a random sign. The baseline is none (intermittent demand, clicks) or a slow, quiet TSI series. Prefix-exact; about 0.55 ms per 8192 points in a batch, one core. Priors by hand. |
 
 Jumps (`generators/shocks.py`, shared by Classical and TSI) are an additive term J_t: N_t jumps
 at step t, each of size scale * sign * |z| (z a unit-variance Laplace, t or normal draw, so scale
@@ -76,6 +77,31 @@ shuffled), the moves (`Ordinal(up, down, pull, home)` or `Nominal(costs)`), the 
 (per-state `Effect`s: level in noise sds, noise multiple, half-life; Fourier seasonality; noise
 and jumps as in TSI). Feedback and events act one step later, so y_{t-1}, J_{t-1} -> s_t -> y_t is
 a causal loop with known coefficients. Schemas are in `schemas.py`; pass `schemas=` to use your own.
+
+### Events and pulses (`generators/event_pulses/`)
+
+```python
+from generators import EventPulses
+from generators.event_pulses import Amplitude, EventPulsesModel, Pulse, Timing, Train
+
+gen = EventPulses()
+gen.generate(2000, seed=3).params    # EventPulses(triangle @ hawkes 34.2, ar; base rbf gap 657)
+rhythm = Train(Timing("periodic", 12.0, subdivisions=4, fill=0.3), Pulse("decay", 2.0, attack=0.3), Amplitude(1.0))
+gen.generate_from(EventPulsesModel((rhythm,)), 600, seed=0)
+```
+
+An `EventPulsesModel` is one or two `Train`s, each a `Timing` (when), a `Pulse` (the shape h and
+its width) and an `Amplitude` (how big), on an optional `TSIModel` baseline, times `scale`. Each
+timing's `mean_gap` is the mean number of steps between events, whatever its kind. Events are
+drawn in time order from streams of the series' key, starting far enough before t = 0 that pulses
+already under way are there (a decay's tail, a sawtooth's ramp), and bumps, which reach back
+before their event, look past the end; so prefixes are exact. The reference adds the pulses' mean
+and variance to the baseline's by Campbell's theorem (exact for Poisson times; steps' part grows
+with t). Prior, by hand (`generators/event_pulses/generator.py`): one train 70%, two 30%; timing
+periodic 30%, Poisson 25%, Hawkes 20%, renewal 25%, mean gap LogU(2, 500) steps; shapes spike
+25%, decay 20%, bump 15%, box, triangle, sawtooth and step 10% each, widths LogU(0.05, 1) of the
+mean gap; steps rarer (mean gap LogU(50, 2000)) and two-sided; sizes LogU(0.5, 5); baseline 60%.
+Samples: `examples/event_pulses.py` (`event_pulses*.png`).
 
 ## Training batches (`generators/batch.py`)
 

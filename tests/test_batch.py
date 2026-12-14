@@ -76,8 +76,8 @@ def test_batch_shape_mix_and_reproducibility():
     assert a.values.shape == a.observed.shape == (50, 200) and np.all(np.isfinite(a.values)) and a.observed.all()
     assert np.array_equal(a.values, b.values) and np.array_equal(a.source, b.source)
     assert not np.array_equal(a.values, sampler.sample(8).values)
-    counts = np.bincount(a.source, minlength=4)
-    assert counts.sum() == 50 and np.all(counts >= 12)  # floor(50 / 4) each, the rest at random
+    counts = np.bincount(a.source, minlength=len(REGISTRY))
+    assert counts.sum() == 50 and np.all(counts >= 50 // len(REGISTRY))  # floor(50 / k) each, the rest at random
     assert len(set(a.source[:12])) > 1  # shuffled, not in blocks
 
 
