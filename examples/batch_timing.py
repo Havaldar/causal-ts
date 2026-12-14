@@ -1,4 +1,4 @@
-"""How fast BatchSampler makes training batches: each generator on its own, the four mixed, with
+"""How fast BatchSampler makes training batches: each generator on its own, all of them mixed, with
 one thread and with all of them, and with one process per core (each single-threaded), which is
 how a training loop's data workers would run it.
 

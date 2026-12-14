@@ -90,6 +90,7 @@ time-averaged regime, put through g (level g(mean), scale half the spread of g o
 | `tsi` | Trend + seasonality + irregular, after Nixtla SynForecast's `TSIGenerator`: a flat trend, a linear spline or its RBF-smoothed version (knots from t = 0 for as long as the series runs, at gaps of G U(0.5, 1.5) steps with G = 1024 / LogU(1, 1024), and an independent slope per knot on a time scale of its own), 0-3 random Fourier seasonal shapes (period within about 10% of a calendar or trading-day bar period, up to 10 harmonics with random coefficients, zero mean), and noise from the shared shock models (normal / t / Laplace, optional clustered volatility and AR(1), and Poisson or Hawkes jumps as one-step outliers), combined additively or multiplicatively (additive in logs, so positive). Everything is defined per step rather than relative to the series' length, so prefixes are exact. About 0.9 ms per 8192 points in a batch, one core. Not yet fitted. |
 | `categorical` | A chain of labelled states and the numeric series they drive, both returned. Each step the chain decides whether to leave (a dwell law per state: geometric, Weibull or heavy-tailed Lomax) and then where to: ordered states move with their own decreasing profile up and down, so P(i -> j) never increases with the distance on either side at any step (staying included); unordered states by random costs, with rare moves. The matrix drifts (OU in logs), and transitions can follow seasonal cycles, momentum (moves run on; unordered: routines repeat), feedback from the numeric series and jumps in it (Poisson or Hawkes events that switch states). Each state shifts the numeric series' level and noise. Labels from a library of 16 schemas (credit ratings, machine status, sleep stages, market sessions, ...) with matching effects, or neutral or shuffled names. Prefix-exact; about 1 ms per 8192 points in a batch, one core. Priors by hand. |
 | `event_pulses` | Events and pulses (shot noise): a baseline plus one or two trains of shaped pulses, y_t = scale (b_t + sum_k a_k h((t - tau_k) / w_k)). Event times are periodic (a metronome with optional jitter and subdivided beats that fire with probability `fill`: rhythms), Poisson, Hawkes (bursts, counted per step as the shared jumps are) or a renewal process with gamma or Weibull gaps (lumpy demand). Each pulse is a one-step spike, a box, a triangle, a fast rise with an exponential decay, a Gaussian bump, a ramp that resets at the next event (sawtooth) or a step (level shifts). Amplitudes are a size times a constant, log-normal, AR(1)-over-events, trending or cyclical factor, with a random sign. The baseline is none (intermittent demand, clicks) or a slow, quiet TSI series. Prefix-exact; about 0.55 ms per 8192 points in a batch, one core. Priors by hand. |
+| `attractors` | Classic nonlinear dynamical systems with random settings, after Gilpin's dysts (2021) and Panda (Lai et al. 2025): chaos (Lorenz, Rossler, Chua, Thomas, Halvorsen, Lorenz-96), relaxation cycles, spikes and bursts (Van der Pol, FitzHugh-Nagumo, Hindmarsh-Rose, Brusselator), a driven Duffing spring, populations and epidemics (Lotka-Volterra, four competing species, seasonal SEIR) and delayed feedback (Mackey-Glass). Coefficients are the textbook ones times a log-normal jitter; each draw is run past its transient without noise and kept only if it stays bounded and keeps moving (fixed points and escapes are redrawn), so series start on the attractor. The readout is one coordinate or random weights on all of them, sampled so a cycle spans 10 to 2000 points, plus measurement noise; 20% of series are driven by a TSI series pushing one equation (Panda's skew-product). RK4 in numba, compiled once per system. Prefix-exact; about 3 ms per 8192 points in a batch, one core. Priors by hand. |
 
 Jumps (`generators/shocks.py`, shared by Classical and TSI) are an additive term J_t: N_t jumps
 at step t, each of size scale * sign * |z| (z a unit-variance Laplace, t or normal draw, so scale
@@ -146,6 +147,36 @@ periodic 30%, Poisson 25%, Hawkes 20%, renewal 25%, mean gap LogU(2, 500) steps;
 mean gap; steps rarer (mean gap LogU(50, 2000)) and two-sided; sizes LogU(0.5, 5); baseline 60%.
 Samples: `examples/event_pulses.py` (`event_pulses*.png`).
 
+### Attractors (`generators/attractors/`)
+
+```python
+import dataclasses
+import numpy as np
+from generators import Attractors
+
+gen = Attractors()
+gen.generate(2000, seed=5).params    # Attractors(van_der_pol; 33 samples per cycle; readout mixed; noise 0.025 sd)
+model = gen.sample_params(np.random.default_rng(0))
+gen.settle(dataclasses.replace(model, coefficients=...))   # re-settle edited coefficients
+```
+
+An `AttractorModel` is a system (a name in `systems.NAMES`), its coefficients, readout weights on
+its observed coordinates, a sample step `dt` in the system's own time, a noise sd, an optional
+`Forcing` (a generator's params, the equation it drives and a gain) and `Settled`: the state the
+draw ended in after its noise-free settling run (where the series starts), that run's readout
+mean and sd (the reference) and period (the mean time between upward crossings of the mean). A
+draw is kept when it stays finite, keeps crossing its mean, and its spread holds steady across the
+window; otherwise it is redrawn, up to 12 times, the last at the textbook settings. Each system's
+equations, defaults, jitter spread, RK4 step and settling times are in `systems.py`; Duffing and
+SEIR carry their periodic drive as a phase oscillator so every system is autonomous, and
+Mackey-Glass keeps its delay history on a grid of 64 steps per delay. Prior, by hand
+(`generators/attractors/generator.py`): systems equally likely; coefficients times
+exp(spread U(0, 1) N(0, 1)); readout one coordinate or normal weights over coordinates divided by
+their sd, half each; LogU(10, 2000) samples per cycle; noise LogU(0.001, 0.2) readout sds; forcing
+20% of series, pushing one observed coordinate's rate by LogU(0.1, 5) of its sd per period for each
+sd of a standardised TSI series. The state is held within twice the largest coordinate seen while
+settling, so a strong push can't blow it up. Samples: `examples/attractors.py` (`attractors*.png`).
+
 ## Training batches (`generators/batch.py`)
 
 ```python
@@ -180,18 +211,19 @@ chain in one parallel compiled loop (the categorical kernel, states only) and `C
 running quantiles. In a batch, `StateGaps` always runs a chain of its own, since a categorical
 row's own states aren't kept.
 
-Speed at 512 x 8192, the four generators mixed equally, on a 4-core cloud machine
+Speed at 512 x 8192, the six generators mixed equally, on a 4-core cloud machine
 (`examples/batch_timing.py`; "5 steps" is spikes, level_shift, stuck, clip and missingness, all on
 every row):
 
 | | no steps | spikes + missingness | 5 steps |
 |---|---|---|---|
-| 1 thread | 398 ms (2.5/s) | 593 ms (1.7/s) | 823 ms (1.2/s) |
-| 4 threads | 146 ms (6.8/s) | 283 ms (3.5/s) | 524 ms (1.9/s) |
-| 4 processes, 1 thread each (as data-loader workers) | 8.6/s | 4.9/s | 4.6/s |
+| 1 thread | 596 ms (1.7/s) | 791 ms (1.3/s) | 1040 ms (1.0/s) |
+| 4 threads | 278 ms (3.6/s) | 425 ms (2.4/s) | 555 ms (1.8/s) |
+| 4 processes, 1 thread each (as data-loader workers) | 6.5/s | 5.4/s | 4.1/s |
 
-One core per batch: Categorical, Classical and TSI about 0.9 to 1 ms per row (Classical's
-noise model alone 0.5 ms; its TSI trend is most of the rest), KernelSynth about 0.45 ms. Timings
+One core per batch: Attractors about 3.2 ms per row (most of it the RK4 steps of series sampled
+at few points per cycle; Hindmarsh-Rose and SEIR are the slowest), Categorical, Classical and TSI
+about 0.9 ms, EventPulses 0.6 ms, KernelSynth about 0.4 ms. Timings
 on this shared machine vary by about 20% from run to run. Spikes and missingness add about 0.3 ms per row, the five steps about 1 ms; the costliest
 parts are Clip's running quantiles (about 0.8 ms per quantile bound) and StateGaps' chains, which
 run in parallel threads, and the rest is Python per row.
