@@ -121,6 +121,10 @@ class Generator(ABC):
             return None
         return np.concatenate([r[0] for r in refs] or [np.zeros(0)]), np.concatenate([r[1] for r in refs] or [np.zeros(0)])
 
+    def simulate_with_reference(self, table, lengths, keys):
+        """(simulate_table, reference_table) in one call; a generator may share work between them."""
+        return self.simulate_table(table, lengths, keys), self.reference_table(table, lengths)
+
     # Params as data
     def params_to_dict(self, params: Any) -> dict:
         return P.to_dict(params)

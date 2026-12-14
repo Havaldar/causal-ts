@@ -52,10 +52,11 @@ from dataclasses import dataclass, field
 import numpy as np
 from numba import njit
 
-from .. import shocks
+from .. import rand, shocks
 from ..base import Generator, Seed, Series, streams
 from ..tsi.components import Fourier
 from ..tsi.generator import PRIOR as TSI_PRIOR
+from . import table as T
 from .schemas import SCHEMAS, Schema
 
 LAWS = ("geometric", "weibull", "lomax")
@@ -392,52 +393,6 @@ def _cap(h, w):
     return min(h, 1 / (1 + 1 / w.sum()))
 
 
-@njit(cache=True)
-def _run(ordered, law, scales, shape, hazard_drift, up, down, costs, pull, home,
-         momentum, memory, season_push, season_mobility, season_attraction,
-         fb_push, fb_mobility, fb_attraction, ev_push, ev_mobility, ev_attraction,
-         level, noise_mult, rate, noise, jumps, jump_scale, init, u_init, u_stay, u_move):
-    n, k = noise.size, level.size
-    states, part = np.empty(n, np.int64), np.empty(n)
-    s, tau, m, f, jmp = _pick(init, u_init), 1, 0.0, 0.0, 0.0
-    e = level[s]
-    last = np.full(k, -1)
-    logw, w = np.empty(k), np.empty(k)
-    half = max(1.0, (k - 1) / 2)
-    for t in range(n):
-        if t > 0:
-            m *= memory
-            mob = season_mobility[t] + fb_mobility * abs(f) + ev_mobility * abs(jmp)
-            if not ordered:  # an attractive state also holds the chain: attraction lowers the hazard
-                mob -= season_attraction[t, s] + fb_attraction[s] * f + ev_attraction[s] * jmp
-            h = min(max(_hazard(law, scales[s], shape, tau), 1e-12), 1 - 1e-12)
-            shift = min(max(hazard_drift[t] + mob, -MAX_SHIFT), MAX_SHIFT)
-            h = 1 / (1 + math.exp(-(math.log(h / (1 - h)) + shift)))
-            if ordered:
-                x = pull * (home - s) / half + momentum * m + season_push[t] + fb_push * f + ev_push * jmp
-                _ordinal_logw(s, min(max(x, -MAX_PUSH), MAX_PUSH), up[t], down[t], logw)
-            else:
-                for j in range(k):
-                    logw[j] = (-costs[t, s, j] + season_attraction[t, j] + fb_attraction[j] * f
-                               + ev_attraction[j] * jmp + (momentum if j == last[s] else 0.0))
-            _weights(s, logw, w)
-            if ordered:
-                h = _cap(h, w)
-            if u_stay[t] < h:
-                j = _pick(w, u_move[t])
-                m += 1.0 if j > s else -1.0
-                last[s], s, tau = j, j, 1
-            else:
-                tau += 1
-        states[t] = s
-        e += rate[s] * (level[s] - e)
-        val = e + noise_mult[s] * noise[t]
-        part[t] = val + jumps[t]
-        f = 3 * math.tanh(val / 3)
-        jmp = jumps[t] / jump_scale if jump_scale > 0 else 0.0
-    return states, part
-
-
 class Categorical(Generator):
     """A random categorical series per seed, with the numeric series it drives. Params are a
     ``CategoricalModel``; ``generate`` returns a ``CategoricalSeries`` (numeric values, plus
@@ -575,74 +530,11 @@ class Categorical(Generator):
 
     def simulate_paths(self, params: CategoricalModel, length: int, rng: np.random.Generator,
                        numeric: bool = True) -> tuple[np.ndarray, np.ndarray | None]:
-        """(states, numeric values) of length ``length``. With ``numeric=False``, (states, None):
-        the same states, and the numeric series' noise is skipped when the chain doesn't read
-        it (no feedback, no events)."""
+        """(states, numeric values) of length ``length``; with ``numeric=False``, (states, None).
+        Runs the batch kernel (table.py) on a table of one row."""
         params.check()
-        p, num, n, k = params, params.numeric, length, params.n_states
-        chain_rng, drift_rng, noise_rng, jump_rng = rng.spawn(4)
-        init_rng, stay_rng, move_rng = chain_rng.spawn(3)
-        u_init, u_stay, u_move = init_rng.random(), stay_rng.random(n), move_rng.random(n)
-
-        # Drift: one OU stream for the hazard, then one per increment (ordered) or cost (unordered).
-        n_drift = 2 * (k - 1) if p.ordered else k * k
-        drift_streams = drift_rng.spawn(1 + n_drift)
-        a = 2.0 ** (-1 / p.drift.half_life)
-
-        def ou(r):
-            return p.drift.sd * shocks.unit_ar1(r.standard_normal(n), a) if p.drift.sd else np.zeros(n)
-
-        hazard_drift = ou(drift_streams[0])
-        cols = np.stack([ou(r) for r in drift_streams[1:]], axis=1) if n_drift else np.zeros((n, 0))
-        if p.ordered:
-            up = np.asarray(p.moves.up) * np.exp(cols[:, :k - 1])
-            down = np.asarray(p.moves.down) * np.exp(cols[:, k - 1:])
-            costs, pull, home = np.zeros((0, k, k)), p.moves.pull, p.moves.home
-        else:
-            costs = np.asarray(p.moves.costs) * np.exp(cols.reshape(n, k, k))
-            up = down = np.zeros((0, max(k - 1, 1)))
-            pull = home = 0.0
-
-        t = np.arange(n, dtype=float)
-        season_push, season_mobility, season_attraction = np.zeros(n), np.zeros(n), np.zeros((n, k))
-        for s in p.seasons:
-            shape = s.shape(t)
-            season_push += s.push * shape
-            season_mobility += s.mobility * shape
-            if s.attraction:
-                season_attraction += shape[:, None] * np.asarray(s.attraction)[None, :]
-
-        states_only = not numeric and not (p.feedback.on or p.events.on)  # the chain never reads y
-        if states_only:
-            noise, jumps = np.zeros(n), np.zeros(n)
-        else:
-            noise = shocks.shocks(noise_rng, num.innovation, num.t_df, num.volatility, n)
-            if num.ar:
-                noise = shocks.unit_ar1(noise, num.ar)
-            jumps = num.jumps(n, jump_rng)
-        jump_scale = getattr(num.jumps, "scale", 0.0)
-
-        level = np.array([e.level for e in num.effects])
-        noise_mult = np.array([e.noise for e in num.effects])
-        rate = np.array([1 - 2.0 ** (-1 / e.half_life) for e in num.effects])
-        init = np.asarray(p.dwell.means, float)  # occupancy roughly in proportion to how long states last
-
-        def attraction(link):
-            return np.asarray(link.attraction, float) if link.attraction else np.zeros(k)
-
-        states, part = _run(
-            p.ordered, LAWS.index(p.dwell.law), p.dwell.scales(), float(p.dwell.shape), hazard_drift, up, down, costs,
-            float(pull), float(home), float(p.momentum.strength), 2.0 ** (-1 / p.momentum.half_life),
-            season_push, season_mobility, season_attraction,
-            float(p.feedback.push), float(p.feedback.mobility), attraction(p.feedback),
-            float(p.events.push), float(p.events.mobility), attraction(p.events),
-            level, noise_mult, rate, noise, jumps, float(jump_scale), init, u_init, u_stay, u_move)
-        if not numeric:
-            return states, None
-        y = part + num.level
-        for s in num.seasonals:
-            y = y + s(t)
-        return states, num.scale * y
+        values, states = T.simulate(T.CategoricalTable.from_rows([params]), [length], [rand.key(rng)])
+        return states, (values if numeric else None)
 
     def reference(self, params: CategoricalModel, length: int):
         """Constant: the states' levels averaged with weights in proportion to their mean dwells
@@ -660,6 +552,15 @@ class Categorical(Generator):
     def simulate(self, params: CategoricalModel, length: int, rng: np.random.Generator) -> np.ndarray:
         return self.simulate_paths(params, length, rng)[1]
 
+    def sample_table(self, n: int, rng: np.random.Generator) -> T.CategoricalTable:
+        return T.sample(n, rng, self.prior, self.schemas)
+
+    def simulate_table(self, table, lengths, keys) -> np.ndarray:
+        return T.simulate(_table(table), lengths, keys)[0]
+
+    def reference_table(self, table, lengths):
+        return T.reference(_table(table), lengths)
+
     def generate_from(self, params: CategoricalModel, length: int, seed: Seed) -> CategoricalSeries:
         states, values = self.simulate_paths(params, length, streams(seed)[1])
         values = np.asarray(values, dtype=float)
@@ -675,6 +576,10 @@ class Categorical(Generator):
         df["state"] = np.concatenate([s.states for s in series])
         df["label"] = np.concatenate([s.labels for s in series])
         return df
+
+
+def _table(table) -> T.CategoricalTable:
+    return table if isinstance(table, T.CategoricalTable) else T.CategoricalTable.from_rows(table.rows())
 
 
 def _derangement(rng, k):

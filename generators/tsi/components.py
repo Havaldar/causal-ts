@@ -8,10 +8,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-import numpy as np
-from scipy.special import ndtr
+import math
 
-from .. import shocks
+import numpy as np
+from numba import njit
+
+from .. import rand, shocks
 
 @dataclass(frozen=True)
 class Flat:
@@ -27,9 +29,6 @@ class Flat:
         return 0.0
 
 
-# Knots are drawn in blocks of this many, so the knots up to any time are the same however
-# far a series runs.
-KNOT_BLOCK = 1024
 # Knot slopes are N(0, slope_sd^2) cut at +-SLOPE_CLIP sd, so a trend's steepest slope is known.
 SLOPE_CLIP = 4.0
 # The RBF version only adds the smoothing of knots within this many widths of t (the rest is
@@ -43,8 +42,9 @@ class Spline:
     series runs: one at t = 0, then gaps of gap_mean * U(1 - gap_spread, 1 + gap_spread) steps.
     Each knot has an independent slope N(0, slope_sd^2) (cut at +-4 sd) that holds until the next.
 
-    The knots are drawn from ``seed`` in fixed blocks, so they are part of the model, not of the
-    series' length: a short series is exactly the start of a longer one."""
+    The knots are drawn in order from ``seed`` (gaps and slopes from two streams of it), so they
+    are part of the model, not of the series' length: a short series is exactly the start of a
+    longer one."""
 
     gap_mean: float
     slope_sd: float
@@ -97,22 +97,7 @@ class RBFSpline:
         t = np.asarray(t, dtype=float)
         if t.size == 0:
             return np.zeros_like(t)
-        times, slopes = self.knots(max(t.max(), 0.0))
-        w, reach = self.width, RBF_REACH * self.width
-        jumps = np.diff(slopes)  # jumps[i - 1]: the slope change at knot i >= 1
-        out = _spline(t, times, slopes)
-        # Swap max(t - knot, 0) for its smoothed version, for the knots near enough to matter.
-        lo = np.searchsorted(times, t - reach, side="left")
-        hi = np.searchsorted(times, t + reach, side="right")
-        lo = np.maximum(lo, 1)
-        for k in range(int((hi - lo).max(initial=0))):
-            idx = lo + k
-            ok = idx < hi
-            i = np.where(ok, idx, 1)
-            x = t - times[i]
-            out = out + np.where(ok, jumps[i - 1] * (_smooth_relu(x, w) - np.maximum(x, 0)), 0.0)
-        near = (times > 0) & (times <= reach)  # knots whose smoothing reaches back to t = 0
-        return out - np.sum(jumps[near[1:]] * _smooth_relu(-times[near], w))
+        return _rbf(t, *self.knots(max(t.max(), 0.0)), self.width)
 
     def max_slope(self):
         return SLOPE_CLIP * self.slope_sd
@@ -127,29 +112,80 @@ def _check_knots(trend):
 
 
 def _knots(gap_mean, spread, seed, t_end, slope_sd):
-    """Knot times from 0 until past t_end, and their slopes, drawn in blocks of KNOT_BLOCK."""
-    gap_rng, slope_rng = (np.random.default_rng(s) for s in np.random.SeedSequence(seed).spawn(2))
-    times, last = [np.zeros(1)], 0.0
-    while last <= t_end:
-        block = last + np.cumsum(gap_mean * gap_rng.uniform(1 - spread, 1 + spread, KNOT_BLOCK))
-        times.append(block)
-        last = float(block[-1])
-    times = np.concatenate(times)
-    z = np.concatenate([slope_rng.standard_normal(KNOT_BLOCK) for _ in range(len(times) // KNOT_BLOCK + 1)])
-    return times, slope_sd * np.clip(z[:len(times)], -SLOPE_CLIP, SLOPE_CLIP)
+    """Knot times from 0 until past t_end, and their slopes."""
+    return _draw_knots(float(gap_mean), float(spread), np.uint64(seed), float(t_end), float(slope_sd))
 
 
+@njit(cache=True)
+def _draw_knots(gap_mean, spread, key, t_end, slope_sd):
+    gaps, normals = rand.stream(key, 1), rand.stream(key, 2)
+    times = np.zeros(int(t_end / (gap_mean * (1 - spread))) + 3)  # gaps are at least gap_mean (1 - spread)
+    k = 1
+    while times[k - 1] <= t_end:
+        times[k] = times[k - 1] + gap_mean * (1 - spread + 2 * spread * rand.uniform(gaps))
+        k += 1
+    slopes = np.empty(k)
+    for i in range(k):
+        slopes[i] = slope_sd * min(max(rand.normal(normals), -SLOPE_CLIP), SLOPE_CLIP)
+    return times[:k], slopes
+
+
+@njit(cache=True)
 def _spline(t, times, slopes):
     """The piecewise-linear function through 0 at t = 0 with slopes[i] from times[i] on."""
-    values = np.concatenate([[0.0], np.cumsum(slopes[:-1] * np.diff(times))])
-    j = np.clip(np.searchsorted(times, t, side="right") - 1, 0, None)
-    return values[j] + slopes[j] * (t - times[j])
+    values = np.zeros(times.size)
+    for i in range(1, times.size):
+        values[i] = values[i - 1] + slopes[i - 1] * (times[i] - times[i - 1])
+    out = np.empty(t.size)
+    for i in range(t.size):
+        j = max(np.searchsorted(times, t[i], side="right") - 1, 0)
+        out[i] = values[j] + slopes[j] * (t[i] - times[j])
+    return out
 
 
+@njit(cache=True)
 def _smooth_relu(x, width):
     """max(x, 0) convolved with a Gaussian of sd width: width * (z Phi(z) + phi(z)), z = x / width."""
-    z = np.asarray(x, dtype=float) / width
-    return width * (z * ndtr(z) + np.exp(-0.5 * z * z) / np.sqrt(2 * np.pi))
+    z = x / width
+    return width * (z * 0.5 * math.erfc(-z / math.sqrt(2.0)) + math.exp(-0.5 * z * z) / math.sqrt(2 * math.pi))
+
+
+@njit(cache=True)
+def _rbf(t, times, slopes, width):
+    """The spline with max(t - knot, 0) swapped for its smoothed version at every knot within
+    RBF_REACH widths of t, minus the same at t = 0."""
+    reach = RBF_REACH * width
+    out = _spline(t, times, slopes)
+    at_zero = 0.0
+    for i in range(1, times.size):
+        if times[i] > reach:
+            break
+        at_zero += (slopes[i] - slopes[i - 1]) * _smooth_relu(-times[i], width)
+    for n in range(t.size):
+        lo = max(np.searchsorted(times, t[n] - reach, side="left"), 1)
+        hi = np.searchsorted(times, t[n] + reach, side="right")
+        for i in range(lo, hi):
+            x = t[n] - times[i]
+            out[n] += (slopes[i] - slopes[i - 1]) * (_smooth_relu(x, width) - max(x, 0.0))
+        out[n] -= at_zero
+    return out
+
+
+@njit(cache=True)
+def _fourier(t, period, cos, sin):
+    """sum_k cos[k-1] cos(k a) + sin[k-1] sin(k a), a = 2 pi t / period, with cos(k a) and sin(k a)
+    from those of a by the angle-addition recurrence (two trig calls per step, not 2K)."""
+    out = np.empty(t.size)
+    for n in range(t.size):
+        phase = t[n] / period
+        a = 2 * math.pi * (phase - math.floor(phase))
+        c1, s1 = math.cos(a), math.sin(a)
+        ck, sk, total = c1, s1, 0.0
+        for k in range(cos.size):
+            total += cos[k] * ck + sin[k] * sk
+            ck, sk = ck * c1 - sk * s1, sk * c1 + ck * s1
+        out[n] = total
+    return out
 
 
 @dataclass(frozen=True)
@@ -166,11 +202,8 @@ class Fourier:
             raise ValueError(f"{self}: need period > 0 and as many sine as cosine coefficients, at least one")
 
     def __call__(self, t):
-        a = 2 * np.pi * np.asarray(t, dtype=float) / self.period
-        out = np.zeros_like(a)
-        for k, (c, s) in enumerate(zip(self.cos, self.sin), start=1):
-            out += c * np.cos(k * a) + s * np.sin(k * a)
-        return out
+        t = np.asarray(t, dtype=float)
+        return _fourier(t.ravel(), float(self.period), np.asarray(self.cos, float), np.asarray(self.sin, float)).reshape(t.shape)
 
     @property
     def amplitude(self):

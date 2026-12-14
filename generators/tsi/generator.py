@@ -17,18 +17,20 @@ set amount over the whole series and sets the noise as a fraction of the realise
 spread): every part is a function of the step t, so a short series is exactly the start of a
 longer one. Trend knots are drawn as gaps in steps from t = 0 (never scaled to a length) and
 keep coming for as long as the series runs, so a short series just sees fewer of them.
+
+The parts are compiled with numba, and a batch of series runs in one compiled loop (table.py).
 """
 
 from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass, field
-from functools import lru_cache
 
 import numpy as np
 
-from .. import shocks
+from .. import rand, shocks
 from ..base import Generator
+from . import table as T
 from .components import TRENDS, Flat, Fourier, Irregular, RBFSpline, Spline
 
 # The fastest a multiplicative series' log level may trend, per step: under 500 after 100k
@@ -168,33 +170,29 @@ class TSI(Generator):
         sd of seasonality plus noise around it (jumps included), sd(S + I) = sqrt(sum amplitude^2 / 2
         + sd^2 (1 + jump variance)); when multiplicative, the log-normal sd of
         exp(log_amplitude (S + I)) times the trend's level."""
-        trend = _trend_path(params.trend, length)
-        irr = params.irregular
-        sd = np.sqrt(sum(s.amplitude ** 2 / 2 for s in params.seasonals) + irr.sd ** 2 * (1 + irr.jumps.moments()[1]))
-        if params.multiplicative:
-            level = params.scale * np.exp(params.log_amplitude * trend)
-            v = (params.log_amplitude * sd) ** 2
-            return level, level * float(np.sqrt(np.expm1(v) * np.exp(v)))
-        return params.scale * (params.level + trend), np.full(length, params.scale * sd)
+        return T.reference(T.TSITable.from_rows([params]), [length])
 
     def simulate(self, params: TSIModel, length: int, rng: np.random.Generator) -> np.ndarray:
+        """A batch of one (table.py has the compiled loop)."""
         params.check()
-        t = np.arange(length, dtype=float)
-        x = _trend_path(params.trend, length) + params.irregular(length, rng)
-        for s in params.seasonals:
-            x += s(t)
-        if params.multiplicative:
-            return params.scale * np.exp(params.log_amplitude * x)
-        return params.scale * (params.level + x)
+        return T.simulate(T.TSITable.from_rows([params]), [length], [rand.key(rng)])[0]
+
+    # Batches: the same model, many rows at once (table.py).
+    def sample_table(self, n: int, rng: np.random.Generator) -> T.TSITable:
+        return T.sample(n, rng, self.prior, LOG_TREND_MAX)
+
+    def simulate_table(self, table, lengths, keys) -> np.ndarray:
+        return T.simulate(_table(table), lengths, keys)[0]
+
+    def reference_table(self, table, lengths):
+        return T.reference(_table(table), lengths)
+
+    def simulate_with_reference(self, table, lengths, keys):
+        return T.simulate(_table(table), lengths, keys)
 
 
-@lru_cache(maxsize=16)
-def _trend_path(trend, length: int) -> np.ndarray:
-    """T(0..length-1), cached (read-only): simulate and reference both need it, and a spline
-    trend is a good share of a series' cost."""
-    out = trend(np.arange(length, dtype=float))
-    out.flags.writeable = False
-    return out
+def _table(table) -> T.TSITable:
+    return table if isinstance(table, T.TSITable) else T.TSITable.from_rows(table.rows())
 
 
 def _log_uniform(rng, bounds) -> float:
