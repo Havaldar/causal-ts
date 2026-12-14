@@ -21,7 +21,8 @@ The output is the stationary y itself. Nothing depends on the series length: the
 at the model's mean and runs a burn-in set by the model, and shocks, regime draws, volatility
 noise, segments and jumps each come from their own stream, so for a given seed the series of length n
 is exactly the first n points of any longer one. Values are not standardised per series, since
-that would tie every point's scale to the length. The step loop is compiled with numba.
+that would tie every point's scale to the length. The step loop is compiled with numba, for one
+series or a whole batch (table.py).
 """
 
 from __future__ import annotations
@@ -30,12 +31,12 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 
 import numpy as np
-from numba import njit
 
-from .. import shocks
+from .. import rand, shocks
 from ..base import Generator
-from ..shocks import abs_moment, check_innovation, innovations
+from ..shocks import abs_moment, check_innovation
 from . import mixing as mx
+from . import table as T
 from .ar import Component, is_stationary_ar, moments, pacf_to_ar, stack
 
 PRIOR = {
@@ -160,46 +161,6 @@ def is_valid(model: ClassicalModel) -> bool:
         return False
 
 
-@njit(cache=True)
-def _gated_regime(logw, gate, y, i, y_mean, y_sd, u):
-    """Draw k from softmax(log w_k + sum_l gate[k, l] z_{i-1-l}), z the standardised lags of y."""
-    g = logw.copy()
-    for j in range(g.size):
-        for l in range(gate.shape[1]):
-            g[j] += gate[j, l] * (y[i - 1 - l] - y_mean) / y_sd
-    g = np.exp(g - g.max())
-    target, acc, k = u * g.sum(), g[0], 0
-    while acc < target and k < g.size - 1:
-        k += 1
-        acc += g[k]
-    return k
-
-
-@njit(cache=True)
-def _run(n, pad, regime, gate, logw, u01, coefs, c, sigma, e, shared, period, phi_s, mu_u, mu_v, y_mean, y_sd, season_start):
-    """The step loop. Arrays carry ``pad`` leading values at their means so lags never go out of range.
-    gate.shape[1] == 0 means the regime comes from ``regime``; otherwise it is drawn by the gate."""
-    p, pa = coefs.shape[1], shared.size
-    u, v, y = np.full(pad + n, mu_u), np.full(pad + n, mu_v), np.full(pad + n, y_mean)
-    init = 1 / np.sqrt(1 - phi_s * phi_s)
-    for t in range(n):
-        i = pad + t
-        k = regime[t] if gate.shape[1] == 0 else _gated_regime(logw, gate, y, i, y_mean, y_sd, u01[t])
-        u[i] = c[k] + sigma[k] * e[t]
-        for l in range(p):
-            u[i] += coefs[k, l] * u[i - 1 - l]
-        v[i] = u[i]
-        for l in range(pa):
-            v[i] += shared[l] * v[i - 1 - l]
-        if period == 0:
-            y[i] = v[i]
-        elif t < season_start:  # stationary start of the seasonal factor: each phase is an AR(1) in Phi
-            y[i] = y_mean + (v[i] - mu_v) * init
-        else:
-            y[i] = phi_s * y[i - period] + v[i]
-    return y[pad:]
-
-
 class Classical(Generator):
     """A random mixture autoregressive model per series, simulated past a burn-in. Params are a ``ClassicalModel``."""
 
@@ -241,27 +202,21 @@ class Classical(Generator):
         return np.full(length, float(mean)), np.full(length, float(np.sqrt(var)))
 
     def simulate(self, params: ClassicalModel, length: int, rng: np.random.Generator) -> np.ndarray:
+        """The model past its burn-in: a batch of one (table.py has the step loop)."""
         check(params)
-        w, c, sigma, coefs = stack(params.components)
-        shared = np.asarray(params.shared_ar, float)
-        core_burn = self.prior["burn_in"] + self.prior["burn_in_per_lag"] * (coefs.shape[1] + shared.size)
-        burn = core_burn + params.seasonal_period
-        n = burn + length
-        z_rng, u_rng, vol_rng, mix_rng, jump_rng = rng.spawn(5)  # separate streams: step t's draws don't depend on n
-        z = innovations(z_rng, params.innovation, params.t_df, n)
-        e = params.volatility.scales(z, vol_rng, abs_moment(params.innovation, params.t_df)) * z
-        if not isinstance(params.jumps, shocks.NoJumps):
-            e += params.jumps(n, jump_rng)
-        u01 = u_rng.random(n)
-        mu_u = (w @ c + (w @ sigma) * params.shock_moments()[0]) / (1 - (w @ coefs).sum())
-        mu_v = mu_u / (1 - shared.sum())
-        if isinstance(params.mixing, mx.Softmax):
-            gate, regime = np.asarray(params.mixing.coefs, float), np.zeros(0, np.int64)
-            y_mean, y_var = params.moments()
-        else:
-            gate, regime = np.zeros((len(w), 0)), params.mixing.regimes(w, u01, mix_rng)
-            y_mean, y_var = mu_v / (1 - params.seasonal_coef), 1.0
-        pad = max(coefs.shape[1], shared.size, gate.shape[1], 1)
-        y = _run(n, pad, regime, gate, np.log(w), u01, coefs, c, sigma, e, shared, params.seasonal_period,
-                 params.seasonal_coef, mu_u, mu_v, y_mean, np.sqrt(y_var), core_burn)
-        return y[burn:]
+        return T.simulate(T.ClassicalTable.from_rows([params]), [length], [rand.key(rng)], self.prior)
+
+    # Batches: the same model, many rows at once (table.py).
+    def sample_table(self, n: int, rng: np.random.Generator) -> T.ClassicalTable:
+        return T.sample(n, rng, self.prior)
+
+    def simulate_table(self, table, lengths, keys) -> np.ndarray:
+        if not isinstance(table, T.ClassicalTable):
+            table = T.ClassicalTable.from_rows(table.rows())
+        return T.simulate(table, lengths, keys, self.prior)
+
+    def reference_table(self, table, lengths):
+        if not isinstance(table, T.ClassicalTable):
+            table = T.ClassicalTable.from_rows(table.rows())
+        mean, var = table.moments()
+        return np.repeat(mean, lengths), np.repeat(np.sqrt(var), lengths)

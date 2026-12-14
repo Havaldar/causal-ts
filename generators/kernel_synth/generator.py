@@ -23,6 +23,7 @@ from __future__ import annotations
 import numpy as np
 
 from ..base import Generator
+from . import table as T
 from .kernels import RBF, Kernel, Matern, Periodic, Product, RationalQuadratic, Scaled, Sum, White
 
 # "*_ls", "*_amp", "period_range": log-uniform (lo, hi). "periodic_ls", "matern_nu": uniform.
@@ -159,3 +160,22 @@ class KernelSynth(Generator):
     def reference(self, params: Kernel, length: int):
         """Zero mean and the kernel's sd, k(0) ** 0.5 (1 for sampled kernels)."""
         return np.zeros(length), np.full(length, float(np.sqrt(params(np.zeros(1))[0])))
+
+    # Batches (table.py)
+
+    def sample_table(self, n: int, rng: np.random.Generator) -> T.KernelTable:
+        """n kernels at once. With the default grammar's shape (its probabilities may differ) and
+        terminals, a few vectorised draws; otherwise each kernel from ``sample_kernel``."""
+        default_shape = ({s: {r for r, _ in rules} for s, rules in self.grammar.items()}
+                         == {s: {r for r, _ in rules} for s, rules in GRAMMAR.items()})
+        if default_shape and self.terminals == TERMINALS:
+            return T.sample(n, rng, self.prior, self.grammar, self.max_terms)
+        return T.KernelTable.from_rows([self.sample_kernel(r) for r in rng.spawn(n)], self.max_terms)
+
+    def simulate_table(self, table: T.KernelTable, lengths, keys) -> np.ndarray:
+        return T.simulate(table, lengths, keys)
+
+    def reference_table(self, table: T.KernelTable, lengths):
+        """Zero mean, and the sd sqrt(k(0)) of each row's kernel."""
+        sd = np.sqrt(table.amp.sum(axis=1) + table.noise)
+        return np.zeros(int(np.sum(lengths))), np.repeat(sd, lengths)

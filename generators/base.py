@@ -29,6 +29,7 @@ from typing import Any
 import numpy as np
 
 from . import params as P
+from .table import Rows
 
 Seed = int | Sequence[int]  # e.g. 7, or (7, i) for the i-th series of run 7
 
@@ -96,6 +97,29 @@ class Generator(ABC):
         steps = np.concatenate([np.arange(len(s.values)) for s in series])
         ds = steps if freq is None else pd.date_range(start, periods=steps.max() + 1, freq=freq)[steps]
         return pd.DataFrame({"unique_id": ids, "ds": ds, "y": np.concatenate([s.values for s in series])})
+
+    # Batches (generators/batch.py builds training batches from these). A generator with a
+    # batched form overrides all three; the defaults go one series at a time, so every generator
+    # works in a batch.
+
+    def sample_table(self, n: int, rng: np.random.Generator):
+        """n random models as a table (generators/table.py); row i is a params object."""
+        return Rows(tuple(self.sample_params(r) for r in rng.spawn(n)))
+
+    def simulate_table(self, table, lengths, keys) -> np.ndarray:
+        """Row i of ``table`` simulated for lengths[i] steps from the stream key keys[i]; the rows
+        end to end in one flat array (``table.offsets(lengths)`` in generators/table.py says where
+        each starts)."""
+        return np.concatenate([np.asarray(self.simulate(table.row(i), int(n), np.random.default_rng(int(k))), float)
+                               for i, (n, k) in enumerate(zip(lengths, keys))] or [np.zeros(0)])
+
+    def reference_table(self, table, lengths) -> tuple[np.ndarray, np.ndarray] | None:
+        """``reference`` for every row, end to end like ``simulate_table``; None when the
+        generator has none."""
+        refs = [self.reference(table.row(i), int(n)) for i, n in enumerate(lengths)]
+        if any(r is None for r in refs):
+            return None
+        return np.concatenate([r[0] for r in refs] or [np.zeros(0)]), np.concatenate([r[1] for r in refs] or [np.zeros(0)])
 
     # Params as data
     def params_to_dict(self, params: Any) -> dict:
